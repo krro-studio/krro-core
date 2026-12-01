@@ -5,13 +5,14 @@
    [top.kzre.krro.core.mode :as mode]
    [top.kzre.krro.core.ui.protocol :as ui]
    [top.kzre.krro.core.window :as win]
+   [top.kzre.krro.core.context :as context]
    [top.kzre.krro.core.window-layout :as window-layout]
    [top.kzre.krro.core.hook :as hook]))
 
 
 ;; ── Window 实现（委托原生窗口操作给 native） ────
 (defrecord Window
-  [id frames-atom layout-atom current-frame-id-atom native]
+  [id frames-atom layout-atom current-frame-id-atom params-atom native]
 
   win/IWindow
   (window-id [_] id)
@@ -53,12 +54,13 @@
   (delete-frame! [this frame-id]
     (let [frame (win/get-frame this frame-id)]
       (mode/deactivate-major-mode! (frame/major-mode frame) frame)
-      (ui/destroy-frame! frame)
       (let [new-layout (window-layout/remove-leaf @layout-atom frame-id)]
         (if (window-layout/empty-layout? new-layout)
           (win/close-window! this)                     ;; 无 Frame 剩余，关闭窗口
           (do
             (reset! layout-atom new-layout)
+            ;; 先清理布局，再更新UI
+            (ui/destroy-frame! frame)
             (frame/destroy-frame! frame-id)
             (when-let [next-id (first (window-layout/all-frames new-layout))]
               (win/set-current-frame! this next-id)))))))
@@ -83,7 +85,14 @@
     (win/unregister-window! this)
     nil)
   (native-window [_] native)
-  (layout-desc [_] @layout-atom) )
+  (layout-desc [_] @layout-atom)
+
+  context/IContext
+  (params-atom [_] params-atom)
+  (params [_] @params-atom)
+  (param [_ key] (get @params-atom key))
+  (set-param! [_ key value] (swap! params-atom assoc key value))
+  (remove-param! [_ key] (swap! params-atom dissoc key)))
 
 ;; ── 创建窗口 ────────────────────────────────────
 (defn create-window!
@@ -91,7 +100,9 @@
    & {:keys [id]
       :or   {id (keyword (str "window-" (gensym)))}}]
   (let [;; 创建窗口对象，并立即赋予三个原子（初始为空）
-        win (->Window id (atom {}) (atom []) (atom nil) native)
+        win (->Window id
+                      (atom {}) (atom []) (atom nil) (atom {})
+                      native)
         ;; 在窗口对象完全就绪后，创建初始 Frame
         initial-frame (frame/make-frame win)
         fid (frame/frame-id initial-frame)]
