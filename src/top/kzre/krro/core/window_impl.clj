@@ -55,15 +55,16 @@
     (let [frame (win/get-frame this frame-id)]
       (mode/deactivate-major-mode! (frame/major-mode frame) frame)
       (let [new-layout (window-layout/remove-leaf @layout-atom frame-id)]
-        (if (window-layout/empty-layout? new-layout)
-          (win/close-window! this)                     ;; 无 Frame 剩余，关闭窗口
-          (do
-            (reset! layout-atom new-layout)
-            ;; 先清理布局，再更新UI
-            (ui/destroy-frame! frame)
-            (frame/destroy-frame! frame-id)
-            (when-let [next-id (first (window-layout/all-frames new-layout))]
-              (win/set-current-frame! this next-id)))))))
+        ;; 先清理布局，再更新UI. 无论如何总是要先关闭diff才行，因为ui里面有状态.
+        (reset! layout-atom new-layout)
+        (ui/destroy-frame! frame)
+        (frame/destroy-frame! frame-id)
+        (when-let [next-id (first (window-layout/all-frames new-layout))]
+          ;; TODO 通过导航来找下一个关注的frame
+          (win/set-current-frame! this next-id))
+        ;; 无 Frame 剩余，关闭窗口
+        (when (window-layout/empty-layout? new-layout)
+          (win/close-window! this)))))
 
   (set-split-ratio! [_ path ratio]
     (when (and (number? ratio) (< 0 ratio 1))
