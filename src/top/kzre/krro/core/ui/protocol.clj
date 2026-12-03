@@ -1,7 +1,10 @@
 (ns top.kzre.krro.core.ui.protocol
   "UI 渲染协议，将 EDN 界面描述委托给平台特定渲染器。
    内核不管理任何 UI 状态，仅提供协议骨架。
-   支持多 Frame：渲染布局时需指定所属 Frame。")
+   支持多 Frame：渲染布局时需指定所属 Frame。"
+  (:require
+    [top.kzre.krro.core.frame :as frame]
+    [top.kzre.krro.core.window :as win]))
 
 (defprotocol IRenderer
   (render-frame [this ui-desc frame]

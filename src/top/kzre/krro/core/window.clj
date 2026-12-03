@@ -53,7 +53,7 @@
  (hide-window! [this] "隐藏窗口。")
  (close-window! [this] "关闭窗口，释放资源并从全局注册表中移除。")
  (native-window [this] "返回原生窗口协议")
- )
+ (closed? [this] "窗口是否已经关闭"))
 
 ;; ── 全局注册表 ────────────────────────────────────
 (defonce ^:private window-registry (atom {}))

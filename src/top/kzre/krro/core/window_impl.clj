@@ -11,8 +11,17 @@
 
 
 ;; ── Window 实现（委托原生窗口操作给 native） ────
+(defrecord WindowState
+  [^:boolean closed?])
+
+(defn- make-state []
+  (map->WindowState
+    {:closed? false}))
+
 (defrecord Window
-  [id frames-atom layout-atom current-frame-id-atom params-atom native]
+  [id frames-atom layout-atom current-frame-id-atom params-atom native
+   ;; 杂项状态
+   state-atom]
 
   win/IWindow
   (window-id [_] id)
@@ -84,9 +93,11 @@
   (close-window! [this]
     (when native (win/native-close! native))
     (win/unregister-window! this)
+    (swap! state-atom :closed? true)
     nil)
   (native-window [_] native)
   (layout-desc [_] @layout-atom)
+  (closed? [_] (get @state-atom :closed?))
 
   context/IContext
   (params-atom [_] params-atom)
@@ -103,7 +114,8 @@
   (let [;; 创建窗口对象，并立即赋予三个原子（初始为空）
         win (->Window id
                       (atom {}) (atom []) (atom nil) (atom {})
-                      native)
+                      native
+                      (atom (make-state)))
         ;; 在窗口对象完全就绪后，创建初始 Frame
         initial-frame (frame/make-frame win)
         fid (frame/frame-id initial-frame)]

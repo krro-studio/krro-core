@@ -63,7 +63,7 @@
               (split? node) (mapcat walk (nthrest node 2))))]
     (walk tree)))
 
-(defn get-prop [tree k & default]
+(defn get-prop [tree k & [default]]
   (if-let [ps (props tree)]
     (get ps k default)
     default))

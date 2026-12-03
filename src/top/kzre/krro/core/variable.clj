@@ -5,4 +5,6 @@
 (def ^:dynamic *debug* true)
 
 ;; 全局命令禁用
-(defonce command-disabled (hb/heartbeat-flag))
+(defonce ^:deprecated command-disabled (hb/heartbeat-flag))
+;; 全局 i18n
+(def language (atom :zh-Hans))
