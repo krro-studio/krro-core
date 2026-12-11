@@ -69,11 +69,21 @@
   (when-let [p (get-plugin plugin-id)]
     (:enabled p)))
 
-(defn plugin-unmountable?
-  "插件是否可卸载"
+(defn unmountable?
+  "插件是否可热卸载"
   [plugin-id]
   (when-let [p (get-plugin plugin-id)]
     (fn? (nil? (:unmount p)))))
+
+(defn hot-mountable?
+  "插件是否可以热加载.
+  插件一般在应用层 app ui 启动前加载.
+  必须在这段时间前加载的插件就是非热加载的.
+  反之, 应用启动后还可以加载的，就是热加载，插件需要自己注意这个"
+  [plugin-id]
+  (boolean
+    (when-let [p (get-plugin plugin-id)]
+      (:hot? p))))
 
 (defn unreg-plugin
   "从 map 中移除指定 :id 的插件。"
@@ -91,9 +101,12 @@
 (defn all-enabled-plugins []
   (filter #(plugin-enabled? (:id %)) (all-plugins)))
 
-(defn define-plugin*
+;; 这种api才是正道
+(defn define-plugin [params])
+
+(defn ^:deprecated define-plugin*
   "高阶函数：注册插件类型行为。提供 mount-handler 和可选的 unmount-handler。"
-  ([type mount-handler ] (define-plugin* type mount-handler nil))
+  ([type mount-handler] (define-plugin* type mount-handler nil))
   ([type mount-handler unmount-handler]
    (defmethod mount-plugin! type [p]
      (try
@@ -107,7 +120,9 @@
          (catch Exception e
            (msg/error (str "Plugin unmount-handler error for type " type ": " (.getMessage e)))))))))
 
-(defmacro defplugin
+
+;; 用宏是过度设计
+(defmacro ^:deprecated defplugin
   "定义插件类型的 mount 和（可选）unmount 行为。
    支持两种用法：
    1. 仅 mount：

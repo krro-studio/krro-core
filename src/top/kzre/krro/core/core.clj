@@ -80,10 +80,7 @@
 (re-export
   [top.kzre.krro.core.plugin
    :refer
-   [get-plugin reg-plugin reg-plugin! unreg-plugin
-    enable-plugin! disable-plugin! all-plugins
-    all-enabled-plugins plugin-enabled?
-    plugin-unmountable? ]])
+   [reg-plugin reg-plugin!]])
 
 (re-export
   [top.kzre.krro.core.util
