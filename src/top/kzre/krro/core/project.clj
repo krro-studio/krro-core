@@ -1,15 +1,17 @@
 (ns top.kzre.krro.core.project
   "全局项目数据管理。项目数据是普通的不可变 EDN map，存储在 atom 中。
-   内核只维护元数据与活跃插件集合，模式状态由 Frame 管理，不再存储于项目原子。"
+   内核只维护元数据与活跃插件集合，模式状态由 Frame 管理，不再存储于项目原子。
+
+   只能edn 灵活性太低了。edn 是可读的，但项目必然包含一些不可读的数据。
+   不能是edn，是另外外的一种更完备的持久化结构"
   (:require
    [top.kzre.krro.core.util.edn :as edn]
    [clojure.java.io :as io]
-
    [top.kzre.krro.core.resource :as res])
   (:import
    (java.time Instant)))
 
-;; TODO private 化项目原子，禁止直接获取原始map
+
 (defonce project (atom {}))
 
 

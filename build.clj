@@ -4,6 +4,7 @@
 (def params {:template (tpl/create-template)
              :artifact "krro-core"
              :compile-java? true
+             :compile-clj? true
              :version "0.1.0"})
 
 (defn clean [_]

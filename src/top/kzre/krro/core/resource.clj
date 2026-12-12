@@ -6,12 +6,11 @@
      encoder: (fn [obj ctx] -> proxy-map)
      decoder: (fn [proxy-map] -> obj)
    pred 可以是函数或 Class，若为 Class 则自动优化为 instance? 检查并建立快速索引。
-
-   编码解码方法在本命名空间都是private的，解码完会立即写回原子。保证编码解码平衡。
    "
   (:import (clojure.lang IDeref IPersistentMap IRecord)
            (java.net URI)
-           (java.util Date UUID)))
+           (java.util Date UUID)
+           (top.kzre.krro.core ResourceDelay)))
 
 ;; ── 工具：区分普通 Map 和 DefRecord ────────────────
 (defn ^:private primitive-map?
@@ -59,7 +58,7 @@
 (defn- resource-type? [encoded resource-type]
   (= (::resource-type encoded) resource-type))
 
-(defn- encoded? [m]
+(defn encoded? [m]
   (and (primitive-map? m)
        (get-resource-type m)))
 
@@ -85,7 +84,7 @@
             entries))))
 
 
-(defn- encode
+(defn encode
   "自顶向下递归编码。未注册编码器的非标量对象将立即抛出异常。
    ctx 为上下文 keyword，默认 :memory。"
   ([data] (encode data :memory))
@@ -145,14 +144,22 @@
     (set? x) (into #{} (map shallow-realize x))
     :else x))
 
+
+(defmacro ^:private decode-delay
+  [& body]
+  (list 'new 'top.kzre.krro.core.ResourceDelay (list* `^{:once true} fn* [] body)))
+
+(defn- resource-delay? [m]
+  (instance? ResourceDelay m))
+
 (defn- lazy-decode
   "自底向上惰性解码，返回的结构中代理 map 被 delay 替换。无需上下文。"
   [m]
   (cond
     (primitive-map? m)
     (let [processed (into {} (map (fn [[k v]] [k (lazy-decode v)]) m))]
-      (if (::resource-type m)
-        (delay (decode* (shallow-realize processed)))
+      (if (encoded? m)
+        (decode-delay (decode* (shallow-realize processed)))
         processed))
 
     (vector? m) (mapv lazy-decode m)
@@ -160,17 +167,17 @@
     (set? m)    (into #{} (map lazy-decode m))
     :else       m))
 
-(defn- decode
+(defn decode
   "对数据创建自底向上惰性解码包装。无上下文，纯数据驱动。"
   [data]
   (lazy-decode data))
 
-;; ── 强制求值 ──────────────────────────────────────
+;; ── 强制求值, ──────────────────────────────────────
 (defn- realize
   "递归强制所有 delay，返回完全具体化的数据。"
   [x]
   (cond
-    (instance? IDeref x) (realize @x)
+    (resource-delay? x) (realize @x)
     (primitive-map? x) (into {} (map (fn [[k v]] [k (realize v)]) x))
     (vector? x) (mapv realize x)
     (seq? x) (map realize x)
