@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.plugin
+(ns ^:deprecated top.kzre.krro.core.plugin
   "插件注册分发中心。插件用 map 存储，键为 :id，通过多方法 :type 分派初始化。
    错误信息通过 message 系统输出。"
   (:require [top.kzre.krro.core.message :as msg]))

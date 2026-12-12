@@ -9,6 +9,7 @@
   (:import
    (java.time Instant)))
 
+;; TODO private 化项目原子，禁止直接获取原始map
 (defonce project (atom {}))
 
 
@@ -25,15 +26,9 @@
 
 (defn get-in-project!
   "从全局项目中获取路径的值，自动激活代理 map。参见 resource/get-in-project!"
-  ([ks]
-   (res/get-in-project! project ks))
-  ([ks not-found]
-   (res/get-in-project! project ks not-found)))
+  [path]
+  (res/get-resource! project path))
 
-(defn get-in-project-lazy
-  "从全局项目中获取路径，返回惰性解码树。参见 resource/get-in-project-lazy"
-  [ks]
-  (res/get-in-project-lazy @project ks))
 
 (defn init-project!
   "初始化一个新的最小项目。不再包含 :krro/modes。"

@@ -18,9 +18,9 @@
                      (fn [m] (float-array (:data m))))
 
 (res/reg-resource :int-array
-                     int-array-class
-                     (fn [ia _ctx] {:krro/type :int-array :data (vec ia)})
-                     (fn [m] (int-array (:data m))))
+                  int-array-class
+                  (fn [ia _ctx] {:krro/type :int-array :data (vec ia)})
+                  (fn [m] (int-array (:data m))))
 
 (res/reg-resource :double-array
                      double-array-class
