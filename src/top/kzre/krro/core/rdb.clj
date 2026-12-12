@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.rdb
+(ns ^:deprecated top.kzre.krro.core.rdb
   "关系型数据库抽象工具库，基于原子 map 提供软事务一致性。
    所有操作需要用户传入数据库原子（例如 proj/project）。
    支持表定义、约束验证（非空、唯一、外键）、CRUD 操作、

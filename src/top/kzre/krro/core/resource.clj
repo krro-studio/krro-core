@@ -13,7 +13,7 @@
            (top.kzre.krro.core ResourceDelay)))
 
 ;; ── 工具：区分普通 Map 和 DefRecord ────────────────
-(defn ^:private primitive-map?
+(defn primitive-map?
   "判断是否为普通不可变 map（非 defrecord）。"
   [x]
   (and (map? x)
