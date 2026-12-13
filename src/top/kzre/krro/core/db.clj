@@ -104,7 +104,7 @@
    事件队列已串行，回滚是 `d/db-undo`，pack 由 effect 层负责。"
   (:require [clojure.spec.alpha :as s]
             [top.kzre.krro.core.data :as d])
-  (:import (top.kzre.krro.core.data Database IProxy)))
+  (:import (top.kzre.krro.core.data DataTypeRegistry Database IProxy)))
 
 ;; ═══════════════════════════════════════════════════════════
 ;; 定义
@@ -295,51 +295,51 @@
    返回的新 DBDef 的 [state] 已显式演进（不是计算出来的临时值）。"
   [^DBDef dbdef {:keys [table] :as params}]
   (guarded #(assoc dbdef :error %)
-           (require-param! params :table "table")
-           (let [primary-key  (existing-param params :primary-key :id)
-                 spec         (existing-param params :spec nil)
-                 foreign-keys (existing-param params :foreign-keys [])
-                 unique       (normalize-unique (existing-param params :unique nil))
-                 indexes      (normalize-indexes (existing-param params :indexes nil))
-                 id-gen-fn    (existing-param params :id-gen-fn inc-id-fn)
-                 id-gen?      (existing-param params :id-gen? true)
-                 last-id      (existing-param params :last-id (table-last-id dbdef table))
-                 fks          (mapv ->fk (or foreign-keys []))]
-             (when (contains? (:tables dbdef) table)
-               (throw (ex-info "Table already defined" {:table table})))
-             (doseq [fk fks]
-               (when-not (or (:column fk) (:extractor fk))
-                 (throw (ex-info "Foreign key must have :column or :extractor" {:fk fk})))
-               (when-not (and (get-in fk [:references :table])
-                              (get-in fk [:references :column]))
-                 (throw (ex-info "Foreign key :references needs :table and :column"
-                                 {:fk fk})))
-               (when-not (contains? #{:cascade :restrict :set-null :set-default}
-                                    (:on-delete fk))
-                 (throw (ex-info "Invalid :on-delete" {:fk fk})))
-               (when-not (contains? #{:cascade :restrict} (:on-update fk))
-                 (throw (ex-info "Invalid :on-update" {:fk fk})))
-               ;; extractor 型 fk 想参与 :cascade / :set-null / :set-default 回写，
-               ;; 必须提供 :write-back；:restrict 不需要。
-               (when (and (nil? (:column fk))
-                          (contains? #{:cascade :set-null :set-default} (:on-delete fk))
-                          (nil? (:write-back fk)))
-                 (throw (ex-info "extractor foreign key needs :write-back for this :on-delete"
-                                 {:fk fk}))))
-             (dissoc
-               (assoc
-                 (update dbdef :tables assoc table
-                         (map->TableDef
-                           {:table        table
-                            :primary-key  primary-key
-                            :spec         spec
-                            :foreign-keys fks
-                            :unique       unique
-                            :indexes      indexes
-                            :id-gen-fn    id-gen-fn
-                            :id-gen?      id-gen?}))
-                 :state (assoc-in (state dbdef) [:last-ids table] last-id))
-               :error))))
+    (require-param! params :table "table")
+  (let [primary-key  (existing-param params :primary-key :id)
+        spec         (existing-param params :spec nil)
+        foreign-keys (existing-param params :foreign-keys [])
+        unique       (normalize-unique (existing-param params :unique nil))
+        indexes      (normalize-indexes (existing-param params :indexes nil))
+        id-gen-fn    (existing-param params :id-gen-fn inc-id-fn)
+        id-gen?      (existing-param params :id-gen? true)
+        last-id      (existing-param params :last-id (table-last-id dbdef table))
+        fks          (mapv ->fk (or foreign-keys []))]
+    (when (contains? (:tables dbdef) table)
+      (throw (ex-info "Table already defined" {:table table})))
+    (doseq [fk fks]
+      (when-not (or (:column fk) (:extractor fk))
+        (throw (ex-info "Foreign key must have :column or :extractor" {:fk fk})))
+      (when-not (and (get-in fk [:references :table])
+                     (get-in fk [:references :column]))
+        (throw (ex-info "Foreign key :references needs :table and :column"
+                        {:fk fk})))
+      (when-not (contains? #{:cascade :restrict :set-null :set-default}
+                           (:on-delete fk))
+        (throw (ex-info "Invalid :on-delete" {:fk fk})))
+      (when-not (contains? #{:cascade :restrict} (:on-update fk))
+        (throw (ex-info "Invalid :on-update" {:fk fk})))
+      ;; extractor 型 fk 想参与 :cascade / :set-null / :set-default 回写，
+      ;; 必须提供 :write-back；:restrict 不需要。
+      (when (and (nil? (:column fk))
+                 (contains? #{:cascade :set-null :set-default} (:on-delete fk))
+                 (nil? (:write-back fk)))
+        (throw (ex-info "extractor foreign key needs :write-back for this :on-delete"
+                        {:fk fk}))))
+    (dissoc
+      (assoc
+        (update dbdef :tables assoc table
+                (map->TableDef
+                  {:table        table
+                   :primary-key  primary-key
+                   :spec         spec
+                   :foreign-keys fks
+                   :unique       unique
+                   :indexes      indexes
+                   :id-gen-fn    id-gen-fn
+                   :id-gen?      id-gen?}))
+        :state (assoc-in (state dbdef) [:last-ids table] last-id))
+      :error))))
 
 (defn- table-defs [^DBDef db] (vals (:tables db)))
 
@@ -351,9 +351,9 @@
 ;; ═══════════════════════════════════════════════════════════
 
 ;; ── 第二处约束：data.clj 的叶子校验 ─────────────────
-;; 规则与 data.clj 的 scalar? / valid-value? 对齐；key 为 Class 的
-;; (:data-types db) 由 Database 提供。IProxy 直接放行且不调用 materialize：
-;; 物化与物化后校验发生在 data.clj 的 diff / apply 阶段。
+;; 规则与 data.clj 的 scalar? / valid-value? 对齐；(:data-types db) 是
+;; Java DataTypeRegistry 实例，按 typeFor 查 class。IProxy 直接放行且
+;; 不调用 materialize：物化与物化后校验发生在 data.clj 的 diff / apply 阶段。
 (defn- scalar? [x]
   (or (nil? x) (boolean? x) (number? x) (string? x) (keyword? x)
       (symbol? x) (char? x)
@@ -361,9 +361,9 @@
       (instance? java.util.Date x)
       (instance? java.net.URI x)))
 
-(defn- valid-leaf? [data-types v]
+(defn- valid-leaf? [^DataTypeRegistry data-types v]
   (or (scalar? v)
-      (some? (get data-types (class v)))     ; 已注册 IDataType 实例
+      (some? (when (some? v) (.typeFor data-types v)))  ; 已注册 IDataType 实例
       (instance? IProxy v)
       (map? v)
       (vector? v)))
@@ -445,8 +445,8 @@
               (throw (ex-info "Custom validator failed for foreign key"
                               {:table (:table td) :row row :fk fk
                                :parent parent}))))))))
-  (unique-check! td data row)
-  (assert-leaves! data-types (:table td) row))
+    (unique-check! td data row)
+    (assert-leaves! data-types (:table td) row))
 
 (defn- referencing-fks
   "所有引用 table 的外键描述，带所属（子表）TableDef。"
@@ -511,13 +511,13 @@
                              :set-default (cascade-set db d' child-td fk rows
                                                        (:default fk) vs)
                              :restrict    (do
-                                            (when (seq rows)
-                                              (throw
-                                                (ex-info "Foreign key restrict on delete"
-                                                         {:table table :pk pk
-                                                          :child-table (:table child-td)
-                                                          :fk fk})))
-                                            d'))))
+                                           (when (seq rows)
+                                             (throw
+                                               (ex-info "Foreign key restrict on delete"
+                                                        {:table table :pk pk
+                                                         :child-table (:table child-td)
+                                                         :fk fk})))
+                                           d'))))
                        d
                        (referencing-fks db table))]
           [(set-table d table (dissoc (get-table d table) pk)) vs])))
@@ -691,15 +691,15 @@
    :entry 是该文档新 append 的 DiffEntry（ops 为空时 nil）。"
   [^DBDef dbdef {:keys [db row] :as params}]
   (guarded #(->SaveResult dbdef db nil [] [] %)
-           (require-param! params :db "db")
-           (require-param! params :row "row")
-           (let [table    (require-param! params :table "table")
-                 metadata (existing-param params :metadata {})
-                 [db' data' row' pk-val changed?]
-                 (save-row dbdef (:data-types db) (:data db) table row)]
-             (if changed?
-               (commit db' db data' metadata [row'] [pk-val])
-               (->SaveResult db' db nil [row'] [pk-val] nil)))))
+    (require-param! params :db "db")
+    (require-param! params :row "row")
+    (let [table    (require-param! params :table "table")
+          metadata (existing-param params :metadata {})
+          [db' data' row' pk-val changed?]
+          (save-row dbdef (:data-types db) (:data db) table row)]
+      (if changed?
+        (commit db' db data' metadata [row'] [pk-val])
+        (->SaveResult db' db nil [row'] [pk-val] nil)))))
 
 (defn delete
   "删除行。多态由 params 的 key 区分，不用名称差异或 arity：
@@ -712,10 +712,10 @@
    返回 SaveResult。"
   [^DBDef dbdef {:keys [db] :as params}]
   (guarded #(->SaveResult dbdef db nil [] [] %)
-           (require-param! params :db "db")
-           (let [metadata   (existing-param params :metadata {})
-                 [data' rows ks] (delete-rows dbdef (:data db) params)]
-             (commit dbdef db data' metadata rows ks))))
+    (require-param! params :db "db")
+    (let [metadata   (existing-param params :metadata {})
+          [data' rows ks] (delete-rows dbdef (:data db) params)]
+      (commit dbdef db data' metadata rows ks))))
 
 (defn transact
   "把多个写操作合成一条 DiffEntry。
@@ -732,42 +732,42 @@
    返回 SaveResult，:rows / :keys 为本次所有操作的累计。"
   [^DBDef dbdef {:keys [db] :as params}]
   (guarded #(->SaveResult dbdef db nil [] [] %)
-           (require-param! params :db "db")
-           (let [ops      (require-param! params :ops "ops")
-                 metadata (existing-param params :metadata {})
-                 _        (when-not (vector? ops)
-                            (throw (ex-info ":ops must be a vector" {:ops ops})))
-                 acc      (reduce
-                            (fn [acc {:keys [op table row] :as desc}]
-                              (when-not (map? desc)
-                                (throw (ex-info "op must be a map" {:op desc})))
-                              (case op
-                                :save
-                                (let [_ (require-param! desc :table "table")
-                                      _ (require-param! desc :row "row")
-                                      [dbdef' data' row' k _]
-                                      (save-row (:dbdef acc) (:data-types db)
-                                                (:data acc) table row)]
-                                  (-> acc
-                                      (assoc :dbdef dbdef' :data data')
-                                      (update :rows conj row')
-                                      (update :keys conj k)))
+    (require-param! params :db "db")
+    (let [ops      (require-param! params :ops "ops")
+          metadata (existing-param params :metadata {})
+          _        (when-not (vector? ops)
+                     (throw (ex-info ":ops must be a vector" {:ops ops})))
+          acc      (reduce
+                     (fn [acc {:keys [op table row] :as desc}]
+                       (when-not (map? desc)
+                         (throw (ex-info "op must be a map" {:op desc})))
+                       (case op
+                         :save
+                         (let [_ (require-param! desc :table "table")
+                               _ (require-param! desc :row "row")
+                               [dbdef' data' row' k _]
+                               (save-row (:dbdef acc) (:data-types db)
+                                         (:data acc) table row)]
+                           (-> acc
+                               (assoc :dbdef dbdef' :data data')
+                               (update :rows conj row')
+                               (update :keys conj k)))
 
-                                :delete
-                                (let [[data' rows ks]
-                                      (delete-rows (:dbdef acc) (:data acc)
-                                                   (select-keys desc [:table :pred
-                                                                      :primary-key]))]
-                                  (-> acc
-                                      (assoc :data data')
-                                      (update :rows into rows)
-                                      (update :keys into ks)))
+                         :delete
+                         (let [[data' rows ks]
+                               (delete-rows (:dbdef acc) (:data acc)
+                                            (select-keys desc [:table :pred
+                                                              :primary-key]))]
+                           (-> acc
+                               (assoc :data data')
+                               (update :rows into rows)
+                               (update :keys into ks)))
 
-                                (throw (ex-info "Unknown op" {:op op :desc desc}))))
-                            {:dbdef dbdef :data (:data db) :rows [] :keys []}
-                            ops)]
-             (commit (:dbdef acc) db (:data acc) metadata
-                     (:rows acc) (:keys acc)))))
+                         (throw (ex-info "Unknown op" {:op op :desc desc}))))
+                     {:dbdef dbdef :data (:data db) :rows [] :keys []}
+                     ops)]
+      (commit (:dbdef acc) db (:data acc) metadata
+              (:rows acc) (:keys acc)))))
 
 ;; ═══════════════════════════════════════════════════════════
 ;; 读（可从任意历史节点出发）
@@ -791,8 +791,8 @@
             (let [table (:table td)]
               (reduce (fn [m col]
                         (assoc m [table col]
-                                 (group-by #(get % col)
-                                           (vals (get-table data table)))))
+                               (group-by #(get % col)
+                                        (vals (get-table data table)))))
                       m (:indexes td))))
           {} (table-defs dbdef)))
 
@@ -842,38 +842,38 @@
    返回 QueryResult。"
   [^DBDef dbdef {:keys [db pred primary-key] :as params}]
   (guarded #(->QueryResult [] %)
-           (require-param! params :db "db")
-           (let [has-pk?   (contains? params :primary-key)
-                 has-pred? (contains? params :pred)
-                 _         (when (and has-pk? has-pred?)
-                             (throw (ex-info "query accepts at most one of :pred or :primary-key"
-                                             {:available (vec (keys params))})))
-                 idx       (existing-param params :idx nil)
-                 data      (data-of db idx)
-                 tds       (if-let [t (:table params)]
-                             (if-let [td (get-in dbdef [:tables t])]
-                               [td]
-                               (throw (ex-info "Table not defined" {:table t})))
-                             (table-defs dbdef))
-                 indexes   (build-indexes data dbdef)
-                 eq        (:eq params)
-                 base      (if has-pk?
-                             (vec (for [td tds
-                                        :let [tbl (get-table data (:table td))]
-                                        :when (contains? tbl primary-key)]
-                                    (get tbl primary-key)))
-                             (vec (mapcat (fn [td]
-                                            (let [tbl (get-table data (:table td))]
-                                              (if pred (filter pred (vals tbl)) (vals tbl))))
-                                          tds)))
-                 cand      (eq-candidates tds indexes eq)
-                 ;; 只在「无选择器、基础集就是该表全行」时用索引候选替换全表扫描；
-                 ;; 有 :pred / :primary-key 时不能替换，否则会丢掉选择器结果。
-                 base'     (if (and (some? cand) (not has-pk?) (nil? pred))
-                             cand
-                             base)
-                 rows      (apply-query-options base' params)]
-             (->QueryResult rows nil))))
+    (require-param! params :db "db")
+    (let [has-pk?   (contains? params :primary-key)
+          has-pred? (contains? params :pred)
+          _         (when (and has-pk? has-pred?)
+                      (throw (ex-info "query accepts at most one of :pred or :primary-key"
+                                      {:available (vec (keys params))})))
+          idx       (existing-param params :idx nil)
+          data      (data-of db idx)
+          tds       (if-let [t (:table params)]
+                      (if-let [td (get-in dbdef [:tables t])]
+                        [td]
+                        (throw (ex-info "Table not defined" {:table t})))
+                      (table-defs dbdef))
+          indexes   (build-indexes data dbdef)
+          eq        (:eq params)
+          base      (if has-pk?
+                      (vec (for [td tds
+                                 :let [tbl (get-table data (:table td))]
+                                 :when (contains? tbl primary-key)]
+                             (get tbl primary-key)))
+                      (vec (mapcat (fn [td]
+                                     (let [tbl (get-table data (:table td))]
+                                       (if pred (filter pred (vals tbl)) (vals tbl))))
+                                   tds)))
+          cand      (eq-candidates tds indexes eq)
+          ;; 只在「无选择器、基础集就是该表全行」时用索引候选替换全表扫描；
+          ;; 有 :pred / :primary-key 时不能替换，否则会丢掉选择器结果。
+          base'     (if (and (some? cand) (not has-pk?) (nil? pred))
+                      cand
+                      base)
+          rows      (apply-query-options base' params)]
+      (->QueryResult rows nil))))
 
 ;; ═══════════════════════════════════════════════════════════
 ;; 关联查询（inner join / left join）
@@ -884,43 +884,43 @@
    :idx 可选（:root / entry idx 时从任意历史节点派生）。纯读，不移动游标。"
   [^DBDef dbdef kind {:keys [db] :as params}]
   (guarded #(->QueryResult [] %)
-           (require-param! params :db "db")
-           (require-param! params :table-a "table-a")
-           (require-param! params :table-b "table-b")
-           (require-param! params :join-on "join-on")
-           (require-param! params :merge "merge")
-           (let [table-a  (:table-a params)
-                 table-b  (:table-b params)
-                 join-on  (:join-on params)
-                 merge-fn (:merge params)
-                 idx      (existing-param params :idx nil)
-                 _        (when-not (instance? Database db)
-                            (throw (ex-info ":db must be a Database" {:db db})))
-                 _        (doseq [t [table-a table-b]]
-                            (when-not (get-in dbdef [:tables t])
-                              (throw (ex-info "Table not defined" {:table t}))))
-                 _        (when-not (and (:local join-on) (:foreign join-on))
-                            (throw (ex-info ":join-on needs :local and :foreign"
-                                            {:join-on join-on})))
-                 _        (when-not (ifn? merge-fn)
-                            (throw (ex-info ":merge must be ifn?" {:merge merge-fn})))
-                 data     (data-of db idx)
-                 rows-a   (vec (vals (get-table data table-a)))
-                 rows-b   (vec (vals (get-table data table-b)))
-                 local    (:local join-on)
-                 foreign  (:foreign join-on)
-                 indexes  (build-indexes data dbdef)
-                 matched  (fn [a]
-                            (or (index-lookup indexes table-b foreign (get a local))
-                                (filterv #(= (get a local) (get % foreign)) rows-b)))
-                 rows     (if (= kind :left)
-                            (vec (for [a rows-a
-                                       b (or (seq (matched a)) [nil])]
-                                   (merge-fn a b)))
-                            (vec (for [a rows-a
-                                       b (matched a)]
-                                   (merge-fn a b))))]
-             (->QueryResult rows nil))))
+    (require-param! params :db "db")
+    (require-param! params :table-a "table-a")
+    (require-param! params :table-b "table-b")
+    (require-param! params :join-on "join-on")
+    (require-param! params :merge "merge")
+    (let [table-a  (:table-a params)
+          table-b  (:table-b params)
+          join-on  (:join-on params)
+          merge-fn (:merge params)
+          idx      (existing-param params :idx nil)
+          _        (when-not (instance? Database db)
+                     (throw (ex-info ":db must be a Database" {:db db})))
+          _        (doseq [t [table-a table-b]]
+                     (when-not (get-in dbdef [:tables t])
+                       (throw (ex-info "Table not defined" {:table t}))))
+          _        (when-not (and (:local join-on) (:foreign join-on))
+                     (throw (ex-info ":join-on needs :local and :foreign"
+                                     {:join-on join-on})))
+          _        (when-not (ifn? merge-fn)
+                     (throw (ex-info ":merge must be ifn?" {:merge merge-fn})))
+          data     (data-of db idx)
+          rows-a   (vec (vals (get-table data table-a)))
+          rows-b   (vec (vals (get-table data table-b)))
+          local    (:local join-on)
+          foreign  (:foreign join-on)
+          indexes  (build-indexes data dbdef)
+          matched  (fn [a]
+                     (or (index-lookup indexes table-b foreign (get a local))
+                         (filterv #(= (get a local) (get % foreign)) rows-b)))
+          rows     (if (= kind :left)
+                     (vec (for [a rows-a
+                                b (or (seq (matched a)) [nil])]
+                            (merge-fn a b)))
+                     (vec (for [a rows-a
+                                b (matched a)]
+                            (merge-fn a b))))]
+      (->QueryResult rows nil))))
 
 (defn inner-join
   "内连接两表，只保留两侧都有匹配的行。
@@ -956,23 +956,23 @@
    适合 load-db 之后 / pack 之前 / 导入外部数据时调用。"
   [^DBDef dbdef {:keys [db] :as params}]
   (guarded #(->ValidationResult [] %)
-           (require-param! params :db "db")
-           (let [data   (data-of db (existing-param params :idx nil))
-                 dts    (:data-types db)
-                 errors (vec
-                          (mapcat
-                            (fn [td]
-                              (let [table (:table td)]
-                                (mapcat
-                                  (fn [[k row]]
-                                    (try
-                                      (validate-row! dts td data row)
-                                      nil
-                                      (catch clojure.lang.ExceptionInfo e
-                                        [{:table   table
-                                          :path    [k]
-                                          :message (.getMessage e)
-                                          :data    (ex-data e)}])))
-                                  (get-table data table))))
-                            (table-defs dbdef)))]
-             (->ValidationResult errors nil))))
+    (require-param! params :db "db")
+    (let [data   (data-of db (existing-param params :idx nil))
+          dts    (:data-types db)
+          errors (vec
+                   (mapcat
+                     (fn [td]
+                       (let [table (:table td)]
+                         (mapcat
+                           (fn [[k row]]
+                             (try
+                               (validate-row! dts td data row)
+                               nil
+                               (catch clojure.lang.ExceptionInfo e
+                                 [{:table   table
+                                   :path    [k]
+                                   :message (.getMessage e)
+                                   :data    (ex-data e)}])))
+                           (get-table data table))))
+                     (table-defs dbdef)))]
+      (->ValidationResult errors nil))))

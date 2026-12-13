@@ -11,7 +11,7 @@
             [clojure.test :refer :all]
             [top.kzre.krro.core.data :as d]
             [top.kzre.krro.core.db :as db])
-  (:import [top.kzre.krro.core.data DataDiff IDiff IDataType IProxy]))
+  (:import [top.kzre.krro.core.data DataDiff IDiff IDataType IProxy Oplog]))
 
 ;; ═══════════════════════════════════════════════════════════
 ;; fixtures
@@ -160,16 +160,16 @@
   (testing "重复注册 / 非法外键定义记入 :error"
     (is (some? (:error (db/create-table defs {:table :users :spec users-spec}))))
     (is (some? (:error (db/create-table (db/create {})
-                                        {:table :t :foreign-keys [{}]}))))
+                                  {:table :t :foreign-keys [{}]}))))
     (is (some? (:error (db/create-table (db/create {})
-                                        {:table :t
-                                         :foreign-keys [{:column :x
-                                                         :references {:table :t}}]}))))
+                                  {:table :t
+                                   :foreign-keys [{:column :x
+                                                   :references {:table :t}}]}))))
     (is (some? (:error (db/create-table (db/create {})
-                                        {:table :t
-                                         :foreign-keys [{:column :x
-                                                         :references {:table :t :column :id}
-                                                         :on-delete :bogus}]})))))
+                                  {:table :t
+                                   :foreign-keys [{:column :x
+                                                   :references {:table :t :column :id}
+                                                   :on-delete :bogus}]})))))
   (testing "外键默认值 :restrict，可改成 :cascade"
     (let [fk (first (:foreign-keys (get-in defs [:tables :posts])))]
       (is (= :restrict (:on-delete fk)))
@@ -206,7 +206,7 @@
       (is (some? (:entry r)))
       (is (= m (:metadata (:entry r))))
       (is (= [nil] (mapv :parent-idx (entries-of (:db r)))))
-      (is (every? #(= :users (first (d/op-path %))) (:ops (:entry r))))))
+      (is (every? #(= :users (first (.getPath ^Oplog %))) (:ops (:entry r))))))
   (testing "ops 为空时 :entry 为 nil，无新增条目"
     (let [r1 (save* defs (mk-db {}) :users {:name "a"})
           r2 (save* (:db-def r1) (:db r1) :users (first (:rows r1)))]
@@ -221,7 +221,7 @@
     (is (some? (:error (db/save defs {:db (mk-db {}) :row {:name "a"}}))))
     ;; 表不存在记入 :error
     (is (some? (:error (db/save defs {:db (mk-db {}) :table :nope
-                                      :row {:name "a"}}))))
+                                     :row {:name "a"}}))))
     ;; 明确给了 :table 后，spec 不合格照样拒绝（不靠 spec 猜表）
     (is (some? (:error (save* defs (mk-db {}) :users {:unknown 1}))))
     ;; 两个表用同一个 spec 也不再有歧义：由 :table 决定
@@ -286,8 +286,8 @@
     (let [r1 (save* defs (mk-db {}) :users {:name "a"})
           r2 (save* (:db-def r1) (:db r1) :posts {:user 0})]
       (is (some? (:error (db/delete (:db-def r2)
-                                    {:db (:db r2)
-                                     :pred #(= "a" (:name %))}))))))
+                              {:db (:db r2)
+                               :pred #(= "a" (:name %))}))))))
   (testing "先删子行再删父行，:keys/:rows 与实际删除一致"
     (let [r1 (save* defs (mk-db {}) :users {:name "a"})
           r2 (save* (:db-def r1) (:db r1) :posts {:user 0})
@@ -464,7 +464,7 @@
       (is (nil? (:error (db/create-table bad {:table :t :spec users-spec}))))
       (is (= #{:t} (set (keys (:tables
                                 (db/create-table bad {:table :t
-                                                      :spec users-spec}))))))))
+                                                       :spec users-spec}))))))))
   (testing "失败后 db 的 current-idx 与历史树完全未动"
     (let [r1 (save* defs (mk-db {}) :users {:name "a"})
           db (:db r1)
@@ -477,15 +477,40 @@
 ;; 第二处约束：data.clj 的叶子校验（保存时显式执行）
 ;; ═══════════════════════════════════════════════════════════
 
+(defn- file-path [^java.io.File f] (.getPath f))
+
 (defn- file-dt
-  "把 java.io.File 注册成自定义叶子类型。"
+  "把 java.io.File 注册成自定义叶子类型；流约定与 data_test 的 string-dt 同构。"
   []
   (reify IDataType
+    (typeKey [_] :krro/file)
     (typeClass [_] java.io.File)
-    (instanceToBytes [_ inst] (byte-array 0))
-    (bytesToInstance [_ data] nil)
-    (diffToBytes [_ diff] (byte-array 0))
-    (bytesToDiff [_ data] nil)
+    (writeInstance [_ out inst]
+      (.write ^java.io.OutputStream out
+              (.getBytes ^String (file-path inst) "UTF-8")))
+    (readInstance [_ in]
+      (let [baos (java.io.ByteArrayOutputStream.)
+            buf  (byte-array 256)]
+        (loop []
+          (let [n (.read ^java.io.InputStream in buf)]
+            (when (pos? n) (.write baos buf 0 n) (recur))))
+        (java.io.File. (String. (.toByteArray baos) "UTF-8"))))
+    (writeDiff [_ out diff]
+      (let [dos (java.io.DataOutputStream. out)
+            ob  (.getBytes ^String (file-path (.undo ^DataDiff diff nil)) "UTF-8")
+            nb  (.getBytes ^String (file-path (.apply ^DataDiff diff nil)) "UTF-8")]
+        (.writeInt dos (alength ob)) (.write dos ob)
+        (.writeInt dos (alength nb)) (.write dos nb)
+        (.flush dos)))
+    (readDiff [_ in]
+      (let [dis (java.io.DataInputStream. in)
+            oa  (byte-array (.readInt dis))]
+        (.readFully dis oa)
+        (let [na (byte-array (.readInt dis))]
+          (.readFully dis na)
+          (DataDiff.
+            (reify IDiff (apply [_ _] (java.io.File. (String. na "UTF-8"))))
+            (reify IDiff (apply [_ _] (java.io.File. (String. oa "UTF-8"))))))))
     (diff [_ old nxt]
       (DataDiff.
         (reify IDiff (apply [_ t] nxt))
@@ -914,34 +939,34 @@
     (let [db (mk-db idx-data)
           q (db/query indexed-defs {:db db :table :users})]
       (is (= ["a" "a" "b"] (mapv :name (:rows (db/query indexed-defs
-                                                        {:db db :table :users
-                                                         :order-by :name})))))
+                                                          {:db db :table :users
+                                                           :order-by :name})))))
       (is (= 2 (count (:rows (db/query indexed-defs
                                        {:db db :table :users :limit 2})))))
       (is (= #{{:name "a"} {:name "b"}}
              (set (:rows (db/query indexed-defs
                                    {:db db :table :users :select [:name]})))))
       (let [names (:rows (db/query indexed-defs
-                                   {:db db :table :users
-                                    :select :name}))]
+                                    {:db db :table :users
+                                     :select :name}))]
         (is (= 3 (count names)))
         (is (= #{"a" "b"} (set names))))
       (is (= 3 (count (:rows q)))))))
-(testing "join 用右表派生索引时语义不变"
-  (let [ddef (-> (db/create {})
-                 (ct {:table :users :spec users-spec})
-                 (ct {:table :posts :spec posts-spec :indexes [:user]}))
-        r1 (save* ddef (mk-db {}) :users {:name "a"})
-        r2 (save* (:db-def r1) (:db r1) :users {:name "b"})
-        r3 (save* (:db-def r2) (:db r2) :posts {:user 0})
-        r4 (save* (:db-def r3) (:db r3) :posts {:user 0})
-        db (:db r4)
-        q (db/inner-join (:db-def r4)
-                         {:db db :table-a :users :table-b :posts
-                          :join-on {:local :id :foreign :user}
-                          :merge (fn [u p] [(:name u) (:id p)])})]
-    (is (nil? (:error q)))
-    (is (= #{["a" 0] ["a" 1]} (set (:rows q))))))
+  (testing "join 用右表派生索引时语义不变"
+    (let [ddef (-> (db/create {})
+                   (ct {:table :users :spec users-spec})
+                   (ct {:table :posts :spec posts-spec :indexes [:user]}))
+          r1 (save* ddef (mk-db {}) :users {:name "a"})
+          r2 (save* (:db-def r1) (:db r1) :users {:name "b"})
+          r3 (save* (:db-def r2) (:db r2) :posts {:user 0})
+          r4 (save* (:db-def r3) (:db r3) :posts {:user 0})
+          db (:db r4)
+          q (db/inner-join (:db-def r4)
+                           {:db db :table-a :users :table-b :posts
+                            :join-on {:local :id :foreign :user}
+                            :merge (fn [u p] [(:name u) (:id p)])})]
+      (is (nil? (:error q)))
+      (is (= #{["a" 0] ["a" 1]} (set (:rows q))))))
 
 ;; ═══════════════════════════════════════════════════════════
 ;; 显式量化状态 DBState / DBDef 独立于 Database 历史

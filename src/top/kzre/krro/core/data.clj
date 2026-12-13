@@ -6,7 +6,7 @@
    `data` 是一棵普通 Clojure map/vector 树，叶子可以是：
      1. 标量：nil / boolean / number / string / keyword / symbol / char
               / UUID / Date / URI
-     2. 已注册的 IDataType 实例：其 (class inst) 在 `data-types` map 中存在
+     2. 已注册的 IDataType 实例：由 `DataTypeRegistry.typeFor` 按 class 判定
      3. IProxy 代理：表示磁盘延迟加载的 IDataType 实例
 
    不允许出现其他形态，否则 `diff-at` 在叶子校验处抛异常。
@@ -23,7 +23,7 @@
 
    ### 移动与构造
 
-   - `make-db`:   创建空历史的 db，data-types 由 IDataType 实例注册
+   - `make-db`:   创建空历史的 db，:data-types 直接持有 Java DataTypeRegistry
    - `db-update`: 在指定节点（默认 current）处追加新 child，current 移到该 child
       - `[db new-data]` / `[db new-data metadata]`：在 current 处追加
       - `[db parent-idx new-data metadata]`：在任意节点处开分支
@@ -34,10 +34,6 @@
       - 带 target-idx：选指定 child，须是 current 的直接 child
    - `db-jump`:   跳到任意 entry，内部通过 undo 到 LCA 再 redo 到 target
    - `load-db`:   从 root-data 与 AOF 条目序列重建 db
-   - `diff-ops` / `db-update-ops` / `db-update-at`:
-                   调用方已知变更位置时的精细更新，只 diff `path` 子树，
-                   不遍历整棵 data 树；`db-update-ops` 还允许多来源 ops
-                   合成一条 entry（事务边界 = 一次 append）
 
    ### 分支浏览
 
@@ -71,34 +67,56 @@
    undo 不跨会话；加载时 current-idx = (dec (count entries))，即最新一条
    entry 所在分支应用后的状态。
 
+   ops 是封闭 Java 类型 `Oplog` 的向量，按 `Oplog.Kind` 用 case 分派；
+   `Oplog` 同时是内存执行形态与盘形态，其 old/new 项是 `DataItem` 值树。
+   内存态的 DIFF 直接持有 `DataDiff` 对象，应用时 `.apply` / `.undo`，不做
+   序列化往返；只有落盘与读盘边界才由 `IDataType` 的流方法写实例与差分。
+   于是整条 AOF 条目只由「封闭 Java 值 + IDataType 约定的字节」组成，
+   重建方无需认识任何 Clojure record 类或协议。
+
    ## 对外接口（Java）
 
    IDiff<T> / DataDiff<T> / IDataType<T> / IProxy<T> 均为 Java 类型，位于同包
    `top.kzre.krro.core.data`。Clojure 侧不再定义协议与 DataDiff 记录：
-     - `data-types` 的 key 取 `IDataType.typeClass()` 返回的 Class
+     - `(:data-types db)` 是 `DataTypeRegistry` 实例，按 `typeFor(Object)`
+       查 class、按 `getType(Keyword)` 查序列化标识，引擎不自建索引
+     - 序列化类型标识取 `IDataType.typeKey()` 返回的 Keyword
      - 叶子差分调用 `IDataType.diff(old, next)`，返回 `DataDiff<T>`
      - 正向/反向应用调用 `DataDiff.apply(t)` / `DataDiff.undo(t)`
-     - 代理判定用 `instance? IProxy`，物化调用 `IProxy.materialize()`"
-  (:import [top.kzre.krro.core.data DataDiff IDataType IProxy]))
+     - `IDataType` 的 write/read 实例与差分走 InputStream / OutputStream，
+       仅在落盘与读盘边界调用；引擎的内存执行链不触碰流
+     - 代理判定用 `instance? IProxy`，物化调用 `IProxy.materialize()`
+     - ops 用 `Oplog` 静态工厂构造，按 `(.getValue (.getKind op))` 分派
+
+   `IOp` 协议与 EDN op map 均已消除，不再有 `op-path` /
+   `apply-forward` / `apply-backward` 协议函数；op 的执行形态只是
+   `case` 上的一组普通函数。"
+  (:import [top.kzre.krro.core.data DataDiff DataItem DataKind DataTypeRegistry
+          IDataType IProxy Oplog]))
 
 ;; ══════════════════════════════════════════
 ;; 对外接口（Java，同包：IDiff / DataDiff / IDataType / IProxy）
 ;; ══════════════════════════════════════════
 
 ;; 用户实现 IDataType<T> 注册自定义叶子类型；diff() 返回 DataDiff<T>，
-;; 内部持有两个互逆的 IDiff<T>。引擎侧不再有 apply-diff / type-class /
-;; materialize 协议函数，统一走 Java 方法调用与 instance? 判定。
+;; 内部持有两个互逆的 IDiff<T>。引擎侧不再定义任何协议或 record，
+;; 统一走 Java 方法调用与 instance? 判定。
 
 (declare realize)
 
 ;; ══════════════════════════════════════════
-;; Op records
+;; Op 值形态（Java Oplog，封闭类型集）
 ;; ══════════════════════════════════════════
 
-(defprotocol IOp
-  (op-path        [this])
-  (apply-forward  [this data])
-  (apply-backward [this data]))
+;; ops 是 Java Oplog 实例的向量，不再有 Clojure 协议、record 或 EDN op map：
+;;   (Oplog/insert  path (->data-item v))
+;;   (Oplog/delete  path (->data-item v))
+;;   (Oplog/replace path (->data-item old) (->data-item new))
+;;   (Oplog/diff    path typeKey <DataDiff 实例>)
+;; Oplog 同时是内存执行形态与盘形态：op-apply 按 .getKind 分派，:diff 直接取
+;; .getDiff() 拿 DataDiff 走 .apply / .undo，不做字节往返；typeKey 只作落盘
+;; 序列化标识，内存执行不读取它。op 的 old/new 是 DataItem（封闭 Java 值树），
+;; 由 ->data-item / item->value 在值树边界做一次显式转换。
 
 (defn- dissoc-in
   "删掉 path 处的值，兼容 map 与 vector 父容器。
@@ -116,32 +134,6 @@
         (update-in data pp dissoc k)
         (dissoc data k)))))
 
-(defrecord InsertOp [path new]
-  IOp
-  (op-path [_] path)
-  (apply-forward  [_ data] (assoc-in data path new))
-  (apply-backward [_ data] (dissoc-in data path)))
-
-(defrecord RemoveOp [path old]
-  IOp
-  (op-path [_] path)
-  (apply-forward  [_ data] (dissoc-in data path))
-  (apply-backward [_ data] (assoc-in data path old)))
-
-(defrecord ReplaceOp [path old new]
-  IOp
-  (op-path [_] path)
-  (apply-forward  [_ data] (assoc-in data path new))
-  (apply-backward [_ data] (assoc-in data path old)))
-
-(defrecord DiffOp [path type-class data-diff]
-  IOp
-  (op-path [_] path)
-  (apply-forward  [_ data]
-    (update-in data path #(.apply ^DataDiff data-diff (realize %))))
-  (apply-backward [_ data]
-    (update-in data path #(.undo ^DataDiff data-diff (realize %)))))
-
 ;; ══════════════════════════════════════════
 ;; Entry / History / Database
 ;; ══════════════════════════════════════════
@@ -156,12 +148,11 @@
 ;; 内部辅助
 ;; ══════════════════════════════════════════
 
-(defn- register-data-type [m dt] (assoc m (.typeClass ^IDataType dt) dt))
 (defn- proxy?  [x] (instance? IProxy x))
 (defn- realize [x] (if (proxy? x) (.materialize ^IProxy x) x))
 
-(defn- data-type-for [data-types inst]
-  (when (some? inst) (get data-types (class inst))))
+(defn- data-type-for [^DataTypeRegistry data-types inst]
+  (when (some? inst) (.typeFor data-types inst)))
 
 (defn- scalar? [x]
   (or (nil? x) (boolean? x) (number? x) (string? x) (keyword? x)
@@ -188,12 +179,36 @@
     (throw (ex-info "Entry index out of range"
                     {:idx idx :count (count entries)}))))
 
+;; DataItem 是跨桥的封闭 Java 值形态；Clojure 内存树是它的展开形态。
+;; 两个方向只在「产出 op」与「应用 op」发生，diff 递归内部不走这两层。
+(defn- ->data-item [data-types v]
+  (cond
+    (map? v)     (DataItem/map (into {} (map (fn [[k x]] [k (->data-item data-types x)]) v)))
+    (vector? v)  (DataItem/vector (mapv #(->data-item data-types %) v))
+    (scalar? v)  (DataItem/scalar v)
+    (or (proxy? v) (some? (data-type-for data-types v)))
+                 (DataItem/instance v)
+    :else        (throw (ex-info "Invalid value in data tree"
+                                 {:value v :value-class (some-> v class)}))))
+
+(defn- item->value [^DataItem it]
+  (when (some? it)
+    (let [d (.getData it)]
+      (condp = (.getKind it)
+        DataKind/EDN_SCALAR d
+        DataKind/INSTANCE   d
+        DataKind/MAP        (into {} (map (fn [^java.util.Map$Entry e]
+                                            [(.getKey e) (item->value (.getValue e))])
+                                          (seq d)))
+        DataKind/VECTOR     (mapv item->value d)
+        (throw (ex-info "Unknown DataKind" {:kind (.getKind it)}))))))
+
 ;; ══════════════════════════════════════════
 ;; 递归 diff
 ;; ══════════════════════════════════════════
 
 (defn- diff-at
-  "递归计算 old → new 的差异，返回 IOp 的向量。
+  "递归计算 old → new 的差异，返回封闭 Java 类型 Oplog 的向量。
 
    ## 骨架分派
 
@@ -208,12 +223,12 @@
 
    情况 | o* 与 n* 的形态                                   | 结果
    -----|--------------------------------------------------|----------------
-    1   | 两边 class 相同且都已注册                        | DiffOp
-    2   | 两边已注册但 class 不同                          | ReplaceOp
-    3   | 一边已注册、另一边是标量                         | ReplaceOp
+    1   | 两边 class 相同且都已注册                        | :diff
+    2   | 两边已注册但 class 不同                          | :replace
+    3   | 一边已注册、另一边是标量                         | :replace
     4   | 一边已注册、另一边未注册非标量                   | 抛异常
-    5   | 一边容器、另一边非容器                           | ReplaceOp
-    6   | 两边都是标量                                     | ReplaceOp
+    5   | 一边容器、另一边非容器                           | :replace
+    6   | 两边都是标量                                     | :replace
     7   | 一边标量、另一边未注册非标量                     | 抛异常
     8   | 两边都是未注册非标量                             | 抛异常"
   [data-types path old new]
@@ -223,26 +238,26 @@
     (and (map? old) (map? new))
     (vec (mapcat
            (fn [k]
-             (let [p   (conj path k)
+             (let [p   (vec (conj path k))
                    ho? (contains? old k)
                    hn? (contains? new k)]
                (cond
                  (and ho? hn?) (diff-at data-types p (get old k) (get new k))
-                 hn?           [(->InsertOp p (get new k))]
-                 ho?           [(->RemoveOp p (get old k))])))
+                 hn?           [(Oplog/insert p (->data-item data-types (get new k)))]
+                 ho?           [(Oplog/delete p (->data-item data-types (get old k)))])))
            ;; distinct 保留顺序：ops 序列确定，便于 AOF 校验与回放
            (distinct (concat (keys old) (keys new)))))
 
     (and (vector? old) (vector? new))
     (vec (mapcat
            (fn [i]
-             (let [p   (conj path i)
+             (let [p   (vec (conj path i))
                    ho? (< i (count old))
                    hn? (< i (count new))]
                (cond
                  (and ho? hn?) (diff-at data-types p (nth old i) (nth new i))
-                 hn?           [(->InsertOp p (nth new i))]
-                 ho?           [(->RemoveOp p (nth old i))])))
+                 hn?           [(Oplog/insert p (->data-item data-types (nth new i)))]
+                 ho?           [(Oplog/delete p (->data-item data-types (nth old i)))])))
            (range (max (count old) (count new)))))
 
     :else
@@ -254,22 +269,25 @@
         (identical? o* n*) []
 
         (and o-dt n-dt (= (class o*) (class n*)))
-        [(->DiffOp path (.typeClass ^IDataType o-dt)
-                   (.diff ^IDataType o-dt o* n*))]
+        [(Oplog/diff (vec path)
+                     (.typeKey ^IDataType o-dt)
+                     (.diff ^IDataType o-dt o* n*))]
 
         :else
         (do
           (assert-valid-value! data-types path o* old)
           (assert-valid-value! data-types path n* new)
-          [(->ReplaceOp path old new)])))))
+          [(Oplog/replace (vec path)
+                          (->data-item data-types old)
+                          (->data-item data-types new))])))))
 
 ;; ══════════════════════════════════════════
 ;; Ops 应用顺序
 ;; ══════════════════════════════════════════
 
 ;; forward 的全序：浅层先（否则浅层 Insert 会覆盖深层已建内容）→
-;; Remove 先于 Replace/DiffOp 先于 Insert → Remove 按 index 降序、
-;; Insert 按 index 升序（diff-at 对同层按生成顺序产出 index 升序）。
+;; :remove 先于 :replace/:diff 先于 :insert → :remove 按 index 降序、
+;; :insert 按 index 升序（diff-at 对同层按生成顺序产出 index 升序）。
 ;; backward 必须是 forward 的严格逆序，才能保证互逆变换。
 (defn- cmp-key [x y]
   (if (and (number? x) (number? y))
@@ -285,13 +303,14 @@
       :else (let [c (cmp-key (first a) (first b))]
               (if (zero? c) (recur (next a) (next b)) c)))))
 
-(defn- op-category [op]
-  (cond (instance? RemoveOp op) 0
-        (instance? InsertOp op) 2
-        :else                   1))
+(defn- op-category [^Oplog op]
+  (case (.getValue (.getKind op))
+    1 0                                          ; DELETE = :remove
+    0 2                                          ; INSERT = :insert
+    1))                                          ; REPLACE / DIFF
 
 (defn- op-compare [a b]
-  (let [pa (op-path a) pb (op-path b)
+  (let [pa (.getPath ^Oplog a) pb (.getPath ^Oplog b)
         ca (op-category a) cb (op-category b)
         d  (compare (count pa) (count pb))]       ; 深度升序
     (if (not (zero? d))
@@ -300,15 +319,42 @@
         (if (not (zero? c))
           c
           (let [p (cmp-path pa pb)]
-            (if (= ca 0) (- p) p)))))))           ; Remove 组反转 index 序
+            (if (= ca 0) (- p) p)))))))           ; :remove 组反转 index 序
 
 (defn- sort-ops-forward [ops] (sort op-compare ops))
 
+;; 落盘/读盘时按 typeKey 找回处理器由 Java 侧 DataTypeRegistry.getType(Keyword)
+;; 负责；引擎的内存执行链不需要注册表。
+
+(defn- op-apply
+  "单条 op 的正向/反向应用，按 Oplog.Kind 分派。op 是 Java Oplog 实例；
+   DIFF 直接持有 DataDiff 对象，应用时 .apply / .undo，不做字节往返。
+   typeKey 只为落盘序列化标识服务，内存执行不读取它。"
+  [data op forward?]
+  (let [p (.getPath ^Oplog op)]
+    (case (.getValue (.getKind ^Oplog op))
+      0 (if forward?                                    ; INSERT
+          (assoc-in data p (item->value (.getNewItem ^Oplog op)))
+          (dissoc-in data p))
+      1 (if forward?                                    ; DELETE
+          (dissoc-in data p)
+          (assoc-in data p (item->value (.getOldItem ^Oplog op))))
+      2 (assoc-in data p                                ; REPLACE
+                  (item->value (if forward?
+                                 (.getNewItem ^Oplog op)
+                                 (.getOldItem ^Oplog op))))
+      3 (let [^DataDiff dd (.getDiff ^Oplog op)]         ; DIFF
+          (update-in data p
+            #(if forward?
+               (.apply dd (realize %))
+               (.undo dd (realize %))))))))
+
 (defn- apply-ops-forward [data ops]
-  (reduce (fn [d op] (apply-forward op d)) data (sort-ops-forward ops)))
+  (reduce (fn [d op] (op-apply d op true))
+          data (sort-ops-forward ops)))
 
 (defn- apply-ops-backward [data ops]
-  (reduce (fn [d op] (apply-backward op d))
+  (reduce (fn [d op] (op-apply d op false))
           data
           (reverse (sort-ops-forward ops))))
 
@@ -521,7 +567,8 @@
 
 (defn apply-steps
   "把单步计划应用到 data。只调用 step-undo / step-redo，逐条单步走；
-   这是「重建只能单步走」的唯一执行入口。"
+   这是「重建只能单步走」的唯一执行入口。ops 里的 :diff 自带 DataDiff
+   对象，故不需要注册表，也不发生序列化。"
   [entries data {:keys [lca up down]}]
   (let [d (reduce (fn [d idx] (step-undo entries d idx)) data up)]
     (walk-down entries d lca down)))
@@ -559,10 +606,11 @@
 
 (defn make-db
   "创建 Database。
-   data-types 是 IDataType 实例的向量。initial-data 是初始数据树。
+   data-type-instances 是 IDataType 实例的向量；直接交给 Java DataTypeRegistry
+   建立双索引，Clojure 侧不再自建 map。initial-data 是初始数据树。
    diff-history 初始为 (empty-history)。"
-  [data-types initial-data]
-  (->Database (reduce register-data-type {} data-types)
+  [data-type-instances initial-data]
+  (->Database (DataTypeRegistry. data-type-instances)
               initial-data
               (empty-history)))
 
@@ -590,57 +638,6 @@
        (-> db
            (assoc :data new-data)
            (update :diff-history append-entry parent-idx ops metadata))))))
-
-;; ══════════════════════════════════════════
-;; 精细更新（调用方已知变更位置时，避免全量 diff）
-;; ══════════════════════════════════════════
-
-(defn diff-ops
-  "计算 `path` 处 old → new 的 ops，路径已带 `path` 前缀。
-
-   与 `db-update` 内部走的是同一个 `diff-at`，但只从 `path` 这棵子树开始
-   递归，不遍历整棵 data 树；调用方知道变更位置时用它做精细 diff。
-   返回的 IOp 向量可直接交给 `db-update-ops` 组合成一次提交。"
-  [data-types path old new]
-  (diff-at data-types path old new))
-
-(defn db-update-ops
-  "直接提交一份 ops，生成一条 entry。
-
-   ops 由调用方构造（`diff-ops` 或手写 InsertOp / RemoveOp / ReplaceOp /
-   DiffOp），自包含且路径为完整路径。新 `:data` 由 `apply-ops-forward`
-   对旧 data 应用 ops 得出——不信任调用方另传的 data，保证
-   `(:data db)` 恒等于 current-idx 的重建结果。
-
-   这是「多来源 ops 合成一次提交」的入口：跨表 / 跨文档的多处变更可以
-   合并成一条 DiffEntry（事务边界 = 一次 append = 一条 AOF 条目）。
-   ops 为空时返回 db 本身。"
-  [^Database db ops metadata]
-  (when-not (every? #(satisfies? IOp %) ops)
-    (throw (ex-info "ops must all satisfy IOp" {:ops ops})))
-  (if (empty? ops)
-    db
-    (let [new-data (apply-ops-forward (:data db) ops)]
-      (-> db
-          (assoc :data new-data)
-          (update :diff-history append-entry
-                  (:current-idx (:diff-history db)) ops metadata)))))
-
-(defn db-update-at
-  "只更新 `path` 处的值，其余子树不参与 diff。
-
-   ([db path value])              metadata 取 {}
-   ([db path value metadata])     显式传入元数据
-
-   等价于 `(db-update-ops db (diff-ops data-types path (get-in data path) value)
-   metadata)`；`path` 为 [] 时退化为全量 diff（同 `db-update`）。
-   注意 `value` 只用于求差分，真正的 `:data` 由 ops 正向应用得出。"
-  ([^Database db path value]
-   (db-update-at db path value {}))
-  ([^Database db path value metadata]
-   (db-update-ops db
-                  (diff-ops (:data-types db) path (get-in (:data db) path) value)
-                  metadata)))
 
 (defn db-undo
   "撤销当前节点：current 移到 parent，反向应用 current entry。
@@ -703,8 +700,8 @@
 
    第 2 步不能退化成「顺序 apply 所有 ops」：AOF 里可能含 undo 后另开的分支
    条目，那样会把分支 ops 应用在一个包含已被撤销修改的状态上。"
-  [data-types root-data disk-entries]
-  (let [base (make-db data-types root-data)
+  [data-type-instances root-data disk-entries]
+  (let [base (make-db data-type-instances root-data)
         h    (reduce
                (fn [h e]
                  (let [{:keys [parent-idx ops metadata]} e

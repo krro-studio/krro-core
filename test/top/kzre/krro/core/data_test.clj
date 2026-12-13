@@ -7,7 +7,8 @@
        \"(require 'top.kzre.krro.core.data-test)(clojure.test/run-tests 'top.kzre.krro.core.data-test)\""
   (:require [clojure.test :refer :all]
             [top.kzre.krro.core.data :as d])
-  (:import [top.kzre.krro.core.data DataDiff IDiff IDataType IProxy]))
+  (:import [top.kzre.krro.core.data DataDiff DataTypeRegistry IDiff IDataType IProxy
+            Oplog Oplog$Kind]))
 
 ;; ══════════════════════════════════════════
 ;; fixtures
@@ -50,21 +51,74 @@
       (d/db-update 0 u1b (get metas 2))    ; 2，parent = 0（任意节点开分支）
       (d/db-update 2 u1c (get metas 3))))  ; 3，parent = 2
 
+(defn- write-old-new
+  "IDataType 的差分流约定：[int old-len][old utf8][int nxt-len][nxt utf8]。
+   流里只有值，不含 IDiff / DataDiff 对象；不关闭 out，生命周期归调用方。"
+  [^java.io.OutputStream out ^String old ^String nxt]
+  (let [dos (java.io.DataOutputStream. out)
+        ob  (.getBytes old "UTF-8")
+        nb  (.getBytes nxt "UTF-8")]
+    (.writeInt dos (alength ob))
+    (.write dos ob)
+    (.writeInt dos (alength nb))
+    (.write dos nb)
+    (.flush dos)))
+
+(defn- read-old-new [^java.io.InputStream in]
+  (let [dis (java.io.DataInputStream. in)
+        oa  (byte-array (.readInt dis))]
+    (.readFully dis oa)
+    (let [na (byte-array (.readInt dis))]
+      (.readFully dis na)
+      [(String. oa "UTF-8") (String. na "UTF-8")])))
+
+(defn- read-all-string [^java.io.InputStream in]
+  (let [baos (java.io.ByteArrayOutputStream.)
+        buf  (byte-array 256)]
+    (loop []
+      (let [n (.read in buf)]
+        (when (pos? n)
+          (.write baos buf 0 n)
+          (recur))))
+    (String. (.toByteArray baos) "UTF-8")))
+
+(defn- constant-diff [old nxt]
+  (DataDiff.
+    (reify IDiff (apply [_ _] nxt))
+    (reify IDiff (apply [_ _] old))))
+
 (defn- string-dt
-  "把 String 注册成自定义叶子类型；差分用两个互逆 IDiff 表达。"
+  "把 String 注册成自定义叶子类型；差分用两个互逆 IDiff 表达。
+
+   内存态 :diff op 直接持有 DataDiff 对象，应用不做序列化往返；
+   writeDiff / readDiff 只在落盘与读盘边界兑现流约定。"
   []
   (reify IDataType
+    (typeKey [_] :krro/string)
     (typeClass [_] String)
-    (instanceToBytes [_ inst] (byte-array 0))
-    (bytesToInstance [_ data] (str data))
-    (diffToBytes [_ diff] (byte-array 0))
-    (bytesToDiff [_ data] nil)
-    (diff [_ old nxt]
-      (DataDiff.
-        (reify IDiff (apply [_ t] nxt))
-        (reify IDiff (apply [_ t] old))))))
+    (writeInstance [_ out inst]
+      (.write ^java.io.OutputStream out (.getBytes ^String inst "UTF-8")))
+    (readInstance [_ in] (read-all-string in))
+    ;; 常量变换忽略入参，故用 apply/undo 在 nil 上取出 nxt/old 写进流
+    (writeDiff [_ out diff]
+      (write-old-new out (.undo ^DataDiff diff nil)
+                         (.apply ^DataDiff diff nil)))
+    (readDiff [_ in]
+      (let [[old nxt] (read-old-new in)]
+        (constant-diff old nxt)))
+    (diff [_ old nxt] (constant-diff old nxt))))
 
 (defn- string-proxy [] (reify IProxy (materialize [_] "proxied")))
+
+;; 注册表是 Java DataTypeRegistry 实例，不再是 Clojure map。
+;; 只有 diff-at 需要它（判叶子是否已注册）；op 应用链不需要。
+(def ^:private empty-dts (DataTypeRegistry. []))
+
+(defn- op-signature [^Oplog op]
+  [(.getValue (.getKind op)) (vec (.getPath op))
+   (some-> (.getOldItem op) .getData)
+   (some-> (.getNewItem op) .getData)
+   (.getTypeKey op)])
 
 ;; 私有函数通过 var 间接调用（避免依赖编译器对 private var 的直接引用规则）
 (def ^:private diff-at
@@ -92,11 +146,15 @@
       (is (= [] (d/history-path db)))
       (is (= [] (d/history-path-at db nil)))
       (is (= root (d/data-at db nil)))))
-  (testing "data-types 以 IDataType.typeClass() 的返回值为 key"
-    (let [dt (string-dt)
-          db (d/make-db [dt] root)]
-      (is (= {String dt} (:data-types db)))
-      (is (identical? dt (get (:data-types db) (class "x")))))))
+  (testing ":data-types 直接持有 Java DataTypeRegistry 实例（不自建 map）"
+    (let [dt  (string-dt)
+          db  (d/make-db [dt] root)
+          reg ^DataTypeRegistry (:data-types db)]
+      (is (instance? DataTypeRegistry reg))
+      (is (identical? dt (.typeFor reg "x")))
+      (is (identical? dt (.getType reg :krro/string)))
+      (is (nil? (.typeFor reg (Object.))))
+      (is (nil? (.getType reg :unknown/key))))))
 
 ;; ══════════════════════════════════════════
 ;; 写 API
@@ -276,8 +334,10 @@
              (d/path-between db 3 3))))
     (testing "apply-steps 与 data-between 等价"
       (let [es (entries-of db)]
-        (is (= u2 (d/apply-steps es u1c (d/path-between db 3 1))))
-        (is (= root (d/apply-steps es u1c (d/path-between db 3 nil))))))))
+        (is (= u2 (d/apply-steps es u1c
+                                 (d/path-between db 3 1))))
+        (is (= root (d/apply-steps es u1c
+                                   (d/path-between db 3 nil))))))))
 
 ;; ══════════════════════════════════════════
 ;; ops 单步应用顺序（互逆变换）
@@ -286,22 +346,23 @@
 (deftest ops-inverse-test
   (testing "forward 命中 new、backward 回到 old（全部 old→new 组合）"
     (doseq [[old nw] (for [a (vals snapshots) b (vals snapshots)] [a b])]
-      (let [ops (diff-at {} [] old nw)]
+      (let [ops (diff-at empty-dts [] old nw)]
         (is (= nw (apply-ops-forward old ops)))
         (is (= old (apply-ops-backward nw ops))))))
   (testing "vector 尾部连续删除/插入 + 混合类型 key 不抛异常"
     (let [old {:a [1 2 3 4], :k 1, :m {:z 0}}
           nw  {:a [9], :k 1, :m {:z 0}, 2 "two", :new-key {:deep [1]}}
-          ops (diff-at {} [] old nw)]
+          ops (diff-at empty-dts [] old nw)]
       (is (= nw (apply-ops-forward old ops)))
       (is (= old (apply-ops-backward nw ops)))))
   (testing "根为 vector 时插入/删除元素"
     (let [old [1 2 3]
           nw  [1 2 3 4 5]
-          ops (diff-at {} [] old nw)]
+          ops (diff-at empty-dts [] old nw)]
       (is (= nw (apply-ops-forward old ops)))
       (is (= old (apply-ops-backward nw ops)))
-      (is (= [1 2] (apply-ops-forward [1 2 3] (diff-at {} [] [1 2 3] [1 2]))))))
+      (is (= [1 2] (apply-ops-forward [1 2 3]
+                                      (diff-at empty-dts [] [1 2 3] [1 2]))))))
   (testing "cmp-key 对混合类型 key 可比较"
     (is (integer? (cmp-key 1 2)))
     (is (integer? (cmp-key :a 1)))
@@ -313,17 +374,34 @@
 
 (deftest custom-type-and-proxy-test
   (let [dt  (string-dt)
-        dts {String dt}]
-    (testing "同 class 且已注册 → DiffOp，DataDiff.apply/undo 互逆"
-      (let [ops (diff-at dts [] {:s "a"} {:s "b"})]
+        dts (DataTypeRegistry. [dt])]
+    (testing "同 class 且已注册 → DIFF op 直接持有 DataDiff，应用无字节往返"
+      (let [ops (diff-at dts [] {:s "a"} {:s "b"})
+            op  (first ops)
+            dd  (.getDiff ^Oplog op)]
         (is (= 1 (count ops)))
-        (is (= (class (d/->DiffOp [] nil nil)) (class (first ops))))
+        (is (= Oplog$Kind/DIFF (.getKind ^Oplog op)))
+        (is (= :krro/string (.getTypeKey ^Oplog op)))
+        (is (instance? DataDiff dd))
+        (is (= "b" (.apply ^DataDiff dd "a")))
+        (is (= "a" (.undo ^DataDiff dd "b")))
         (is (= {:s "b"} (apply-ops-forward {:s "a"} ops)))
         (is (= {:s "a"} (apply-ops-backward {:s "b"} ops)))))
-    (testing "已注册类型 vs 标量 / 容器 → ReplaceOp"
+    (testing "落盘/读盘边界由 IDataType 的流读写兑现"
+      (let [baos (java.io.ByteArrayOutputStream.)]
+        (.writeDiff ^IDataType dt baos (.diff ^IDataType dt "old" "new"))
+        (let [rd (.readDiff ^IDataType dt
+                            (java.io.ByteArrayInputStream. (.toByteArray baos)))]
+          (is (= "new" (.apply ^DataDiff rd "old")))
+          (is (= "old" (.undo ^DataDiff rd "new")))))
+      (let [baos (java.io.ByteArrayOutputStream.)]
+        (.writeInstance ^IDataType dt baos "中文")
+        (is (= "中文" (.readInstance ^IDataType dt
+                        (java.io.ByteArrayInputStream. (.toByteArray baos)))))))
+    (testing "已注册类型 vs 标量 / 容器 → REPLACE op"
       (doseq [nw [{:s 42} {:s [1 2]} {:s {:nested 1}}]]
         (let [ops (diff-at dts [] {:s "a"} nw)]
-          (is (= (class (d/->ReplaceOp [] nil nil)) (class (first ops))))
+          (is (= Oplog$Kind/REPLACE (.getKind ^Oplog (first ops))))
           (is (= nw (apply-ops-forward {:s "a"} ops)))
           (is (= {:s "a"} (apply-ops-backward nw ops))))))
     (testing "IProxy 仅在 diff / apply 阶段被 materialize"
@@ -332,7 +410,7 @@
             db' (d/db-update db {:s "real"})]
         (is (= {:s "real"} (:data db')))
         (is (= {:s "real"} (d/data-at db' (current-of db'))))
-        ;; undo 走 DiffOp.undo，得到物化值而非原 proxy 对象
+        ;; undo 走 DIFF op 的 .undo，得到物化值而非原 proxy 对象
         (is (= {:s "proxied"} (:data (d/db-undo db'))))
         ;; 原 db 的 :data 里仍是同一个 proxy 对象，未被就地修改
         (is (identical? px (get-in db [:data :s])))))
@@ -379,7 +457,8 @@
       (is (= (:children (history-of plain)) (:children (history-of rich))))
       (is (= (mapv :parent-idx (entries-of plain))
              (mapv :parent-idx (entries-of rich))))
-      (is (= (mapv :ops (entries-of plain)) (mapv :ops (entries-of rich))))
+      (is (= (mapv #(mapv op-signature (:ops %)) (entries-of plain))
+             (mapv #(mapv op-signature (:ops %)) (entries-of rich))))
       (is (= (d/path-between plain 3 1) (d/path-between rich 3 1)))
       (is (= (d/data-at plain 1) (d/data-at rich 1)))))
   (testing "可以是任意形状，引擎不校验也不解释"
@@ -407,7 +486,8 @@
       (is (= u2 (d/data-at loaded 1)))))
   (testing "含分支的 AOF 不能顺序 apply 所有 ops（反例保护）"
     (let [es    (entries-of (branched-db))
-          naive (reduce (fn [acc e] (apply-ops-forward acc (:ops e))) root es)]
+          naive (reduce (fn [acc e] (apply-ops-forward acc (:ops e)))
+                        root es)]
       (is (not= u1c naive))
       (is (= u1c (:data (d/load-db [] root es))))))
   (testing "空 AOF：current-idx = nil，data = root"
