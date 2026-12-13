@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.use-plugin
+(ns ^:deprecated top.kzre.krro.core.use-plugin
   "use-plugin macro"
   (:require [top.kzre.krro.core.plugin :as plugin]))
 

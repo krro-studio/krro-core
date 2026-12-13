@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.resource
+(ns ^:deprecated top.kzre.krro.core.resource
   "统一的编解码系统，上下文驱动的编码，纯数据驱动的解码。
    编码器根据 ctx (keyword) 决定序列化策略（如 :memory/:project-save/:vcs）。
    解码器无需上下文，代理 map 自带足够的类型和数据信息。

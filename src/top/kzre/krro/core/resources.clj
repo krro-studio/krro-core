@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.resources
+(ns ^:deprecated top.kzre.krro.core.resources
   (:require [top.kzre.krro.core.resource :as res]))
 
 ;; ── 数组类常量（避免重复 Class/forName） ──────────
