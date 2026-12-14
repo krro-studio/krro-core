@@ -3,11 +3,20 @@ package top.kzre.krro.core.data;
 /**
  * 一个合法的数据项：值 + 形态标记。
  *
- * <p>{@link #getData()} 对 {@link DataKind#MAP} / {@link DataKind#VECTOR} 返回的是
- * Clojure 持久化结构，Kotlin 侧不得转型、遍历或比较，只能原样持有并回传 Clojure
- * 边界；{@link DataKind#INSTANCE} 与 {@link DataKind#EDN_SCALAR} 是跨语言可安全
- * 持有的值。于是 AOF 条目的跨桥面仍是「标准 EDN + IDataType 约定的字节」，
- * 不把 Clojure 运行时语义拖进实现层。
+ * <p>本类是**叶子项**：值树里出现 {@code DataItem} 的位置标注的是一个叶子
+ * （{@link DataKind#EDN_SCALAR} / {@link DataKind#INSTANCE}）；一个合法值还可以是
+ * 裸 {@code java.util.Map} / {@code java.util.List} 容器，表示这个位置不是叶子项。
+ * 顶层（oplog 的 old/new item、checkpoint root、seed）因签名固定为本类，用
+ * {@link DataKind#MAP} / {@link DataKind#VECTOR} 标注该项是容器。
+ *
+ * <p>{@link #getData()} 对 MAP / VECTOR 返回 Java 集合视图：键为封闭标量，而
+ * <b>值是任意合法值</b>（{@code DataItem} 叶子或裸 Map / List 容器），不是固定的
+ * {@code DataItem}。序列化边界按 {@code java.util.Map} / {@code java.util.List}
+ * 接口运行时分派递归读写，不转型到任何 {@code clojure.lang.*} 容器具体类、
+ * 不比较、不解释内容。
+ * {@link DataKind#EDN_SCALAR} 用封闭标量 tag 固定编解码；{@link DataKind#INSTANCE}
+ * 交给 {@code IDataType} 的流方法写，落盘时若 {@code data instanceof IProxy} 则
+ * 写引用项（typeKey + blob 路径），本类对引用项没有任何表示。
  */
 public final class DataItem {
     private final Object data;

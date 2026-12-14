@@ -1,0 +1,217 @@
+package top.kzre.krro.core.data;
+
+import clojure.lang.Keyword;
+
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * 同一 {@link Keyword} 的共享 Flyweight：多个 {@link DBSession} 实例共享的
+ * 内存态、显式指针、以及与 DBManager 的异步刷盘连接。
+ *
+ * <p><b>不对外暴露异步状态</b>：没有 pending 计数、没有 syncError getter、
+ * 没有 awaitSync。刷盘失败由 {@link #drainAndConsume()} 在 Session 下一次
+ * 需要权威语义的操作开工前排空并<b>带内消费</b>；一致性责任留在本层，
+ * 不推给用户。
+ *
+ * <p>本身不对外暴露，由 {@link Databases#createSession(Keyword)} 按 id 取用：
+ * {@code acquire()} 增活跃实例数，归零即 {@code dispose()}，注册表随即
+ * 移除——**没有 Session 实例存在就释放**，不永久占据内存。
+ *
+ * <p><b>配置也挂在本 Flyweight 上</b>：{@link DBSession} 的四对
+ * getter/setter 语义作用于<b>共享的 Flyweight</b>，任一实例 set、同 id 全部
+ * 实例 get 到同一份值，随 Flyweight 生灭，不落盘、不跨进程。这样不会出现
+ * 多个实例对同一条刷盘队列发出矛盾指令。四个字段都是 volatile，
+ * setter 可来自任意线程，读取发生在 CAS 路径与单线程刷盘任务里。
+ *
+ * <p><b>创建即加载</b>：{@link #initialize()} 调 DBManager 的「查询当前权威
+ * 状态」（内部已从 Checkpoint 应用所有 Commit），取回 {@link DataItem} 与
+ * HEAD {@link DBSnapshotPointer}，构造初始共享内存态。
+ */
+public final class DBFlyweight {
+
+    private static final int DISPOSED = -1;
+
+    private final Keyword id;
+    private final DBSpec spec;
+    private final DBManager manager;
+
+    private final AtomicReference<DBMemoryState> state;
+    private final AtomicInteger refCount = new AtomicInteger();
+    private final ExecutorService sync = Executors.newSingleThreadExecutor();
+    private volatile Throwable syncFailure;
+
+    // ── 可配置化：四对 getter/setter 的共享落点，默认值 100 / true / true / false ──
+    private volatile int maxDiffCacheSize = 100;
+    private volatile boolean autoPrune = true;
+    private volatile boolean cacheLinearDiff = true;
+    private volatile boolean clearCommitOnCheckpoint = false;
+
+    /** 自动清理窗口起点与近似计数：内部启发式状态，不是契约、不做严格一致。 */
+    private volatile DBSnapshotPointer pruneFrom;
+    private volatile int commitsSincePrune;
+
+    public DBFlyweight(DBManager manager, DBSpec spec) {
+        this.manager = manager;
+        this.spec = spec;
+        this.id = spec.getId();
+        // 占位，initialize() 会用权威态整体替换；未 initialize 不进注册表
+        this.state = new AtomicReference<>(
+                DBMemoryState.initial(spec.getSeed(),
+                        DBSnapshotPointer.memoryCheckpoint(new CheckpointId(0L))));
+    }
+
+    /** 同步取回权威态；必须在进入注册表、被任何实例 acquire 之前完成。 */
+    void initialize() {
+        DBStateResult r = manager.state(id);
+        if (!r.isSuccess()) {
+            throw new IllegalStateException("DBFlyweight: 初始权威态查询失败: " + id,
+                    r.getError());
+        }
+        state.set(DBMemoryState.initial(r.getState(), r.getHead()));
+    }
+
+    public Keyword getId() { return id; }
+    public DBSpec getSpec() { return spec; }
+    public DBManager getManager() { return manager; }
+    public DBMemoryState state() { return state.get(); }
+
+    /** CAS 提交共享内存态；指针不匹配返回 false，由 Session 转成乐观锁失败。 */
+    public boolean compareAndSet(DBMemoryState expected, DBMemoryState next) {
+        return state.compareAndSet(expected, next);
+    }
+
+    /**
+     * 异步刷盘成功后由 Session 内部把不可靠内存指针升级为带 SHA 的可靠指针：
+     * 仅当当前指针仍是同一节点且尚无 sha 时升级，不覆盖别的实例后续的提交。
+     */
+    void upgradePointer(DBSnapshotPointer memoryPointer, DBSnapshotPointer reliable) {
+        if (reliable == null || !reliable.isReliable()) return;
+        while (true) {
+            DBMemoryState cur = state.get();
+            DBSnapshotPointer p = cur.getPointer();
+            if (p.isReliable() || !p.getCheckpoint().equals(memoryPointer.getCheckpoint())
+                    || !Objects.equals(p.getCommit(), memoryPointer.getCommit())) return;
+            if (state.compareAndSet(cur, cur.withPointer(reliable))) return;
+        }
+    }
+
+    /** 串行保序入队；仅本层与 Session 可见。 */
+    void syncSubmit(Runnable task) {
+        sync.submit(() -> {
+            try {
+                task.run();
+            } catch (Throwable t) {
+                syncFailure = t;
+            }
+        });
+    }
+
+    void reportSyncFailure(Throwable t) { syncFailure = t; }
+
+    /**
+     * 排空已入队的刷盘任务并<b>消费</b>此前累积的失败：返回非空即由调用方
+     * 转成对应结果类的 error。这是 Session 保证一致性的内部同步点，不是 API。
+     */
+    Throwable drainAndConsume() {
+        try {
+            sync.submit(() -> {}).get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return e;
+        } catch (java.util.concurrent.ExecutionException e) {
+            syncFailure = e.getCause();
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            // 已 shutdown（如 dispose 后重复排空）：没有可再等待的队列，
+            // 只消费已累积的失败，不向外抛 unchecked 异常。
+        }
+        Throwable t = syncFailure;
+        syncFailure = null;
+        return t;
+    }
+
+    /** 活跃 Session 实例 +1；已释放的 Flyweight 拒绝，调用方重试取新的。 */
+    public boolean acquire() {
+        while (true) {
+            int c = refCount.get();
+            if (c == DISPOSED) return false;
+            if (refCount.compareAndSet(c, c + 1)) return true;
+        }
+    }
+
+    /** 活跃实例 -1；归零立即释放，不等待 GC。 */
+    public boolean release() {
+        int c = refCount.decrementAndGet();
+        if (c == 0) {
+            dispose();
+            return true;
+        }
+        return false;
+    }
+
+    public int refCount() { return refCount.get(); }
+
+    // ─────────────── 配置读写：包内，由固定实现 DBSessionImpl 委托 ───────────────
+
+    int getMaxDiffCacheSize() { return maxDiffCacheSize; }
+    void setMaxDiffCacheSize(int n) { this.maxDiffCacheSize = Math.max(0, n); }
+    boolean isAutoPrune() { return autoPrune; }
+    void setAutoPrune(boolean b) { this.autoPrune = b; }
+    boolean isCacheLinearDiff() { return cacheLinearDiff; }
+    void setCacheLinearDiff(boolean b) { this.cacheLinearDiff = b; }
+    boolean isClearCommitOnCheckpoint() { return clearCommitOnCheckpoint; }
+    void setClearCommitOnCheckpoint(boolean b) { this.clearCommitOnCheckpoint = b; }
+
+    // ─────────────── 自动清理窗口：内部启发式，不进对外契约 ───────────────
+
+    DBSnapshotPointer pruneFrom() { return pruneFrom; }
+    void setPruneFrom(DBSnapshotPointer p) { this.pruneFrom = p; }
+    int noteCommitForPrune() { return ++commitsSincePrune; }
+    void resetPruneWindow(DBSnapshotPointer from) {
+        this.pruneFrom = from;
+        this.commitsSincePrune = 0;
+    }
+
+    /**
+     * 融并掉中间 COMMIT 后，把缓存里指向这些已失效指针的 diff 一并淘汰，
+     * 避免 {@code cacheLinearDiff} 与 {@code autoPrune} 在缓存内容上互相打架。
+     * 范围按同一 CHECKPOINT 下的 commit id 开区间判定；CAS 循环不改写入参。
+     */
+    void invalidateTransitions(DBSnapshotPointer from, DBSnapshotPointer to) {
+        if (from == null || to == null) return;
+        if (from.isCheckpoint() || to.isCheckpoint()) return; // 窗口两端都是 Commit 节点
+        long lo = from.getCommit().getIdNumber();
+        long hi = to.getCommit().getIdNumber();
+        while (true) {
+            DBMemoryState cur = state.get();
+            Map<DBSnapshotPointer, DataDiff<DataItem>> m =
+                    new LinkedHashMap<>(cur.getTransitions());
+            Iterator<DBSnapshotPointer> it = m.keySet().iterator();
+            boolean changed = false;
+            while (it.hasNext()) {
+                DBSnapshotPointer k = it.next();
+                if (k.isCheckpoint()) continue;
+                long n = k.getCommit().getIdNumber();
+                if (k.getCheckpoint().equals(from.getCheckpoint())
+                        && n > lo && n < hi) {
+                    it.remove();
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+            if (state.compareAndSet(cur, cur.at(cur.getCurrent(), cur.getPointer(), m))) return;
+        }
+    }
+
+    void dispose() {
+        drainAndConsume();     // 关闭前排空，绝不留下半条未结案的刷盘
+        refCount.set(DISPOSED);
+        sync.shutdown();
+    }
+}
