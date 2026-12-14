@@ -2,14 +2,12 @@ package top.kzre.krro.core.data;
 
 import clojure.lang.Keyword;
 
-import java.util.List;
-
 /**
  * 数据库履约契约：krro-core 唯一定义的持久化入口，krro-platform 只做实现。
  * 提供 <b>AOF 的树形历史追踪能力</b>，是 {@link DBSession} 的底层支持。
  *
  * <p><b>对外承诺的数据模型</b>：数据由某一个 Checkpoint + 从该 Checkpoint
- * 开始的 Commit（Oplog 序列的提交）导出；Checkpoint 与 Commit 各有
+ * 开始的 Commit（一条 {@link DataItemDiff} 变换的提交）导出；Checkpoint 与 Commit 各有
  * {@link CheckpointId} / {@link CommitId}。对某个状态的定位是这两个 id 加
  * 一个安全保证 SHA 字符串，即 {@link DBSnapshotPointer}。sha 不强制有值：
  * 无 sha 时指针不可靠，可能只是内存态指针，不是可靠的存储分发指针。
@@ -49,6 +47,14 @@ public interface DBManager {
     /**
      * 2. 查询 Diff：给定两个指针，返回用于 from → to 迁移的
      * {@link DBDiffSequence}（{@link DataDiff} 序列）。
+     *
+     * <p>序列可携带<b>伴生的轻量路径元数据</b>
+     * {@link DBDiffSequence#getTouchedPaths()}：由本层从 AOF 记录顺手带上，
+     * 不含任何 {@link DataDiff} 值、不需物化，供需要结构信息的消费方读取
+     * （相交规则与 {@link DBPathVerdictCache#intersects} 共用）。不可用时
+     * {@link DBDiffSequence#pathsKnown()} 为 false。
+     * <b>{@link DBSession#pathChanged} 不依赖它</b>：判据是纯内存窗口，
+     * 本 API 内不发生 IO。
      */
     DBDiffResult diff(Keyword dbid, DBSnapshotPointer from, DBSnapshotPointer to);
 
@@ -67,8 +73,10 @@ public interface DBManager {
     DBStatsResult pathStats(Keyword dbid, DBSnapshotPointer from, DBSnapshotPointer to);
 
     /**
-     * 4. Commit（履约面，由 Session 调用）：{@code ops} 已由 Session 求出
-     * 结构 diff 后给出；{@code meta} 是<b>审计元信息参数类</b>
+     * 4. Commit（履约面，由 Session 调用）：{@code diff} 是 Session 内求出的
+     * 结构 diff，以 {@link DataItemDiff} 接口表达；<b>不收裸
+     * {@code List<Oplog>}</b>，ops 只在实现层写盘时由
+     * {@link DataItemDiff#getOps()} 取出编码。{@code meta} 是<b>审计元信息参数类</b>
      * {@link DBLogMeta}（message / email / username）。DBManager 据此按
      * {@link DBLog} V1 规格生成 {@link DBLog.Kind#COMMIT} 审计记录并编进同一
      * 条 AOF 物理记录（共享整条 CRC），成功时由 {@link DBCommitResult#getLog()}
@@ -77,7 +85,7 @@ public interface DBManager {
      * <p>返回带 SHA 的可靠 {@link DBSnapshotPointer}（{@code getPointer()}）。
      */
     DBCommitResult commit(Keyword dbid, DBSnapshotPointer parent,
-                          List<Oplog> ops, DBLogMeta meta);
+                          DatabaseDiff diff, DBLogMeta meta);
 
     /**
      * 5. Checkpoint：把 {@code base} 处归档为基线，返回新 CheckpointId。

@@ -2,6 +2,7 @@
   "日志宏"
   (:require
     [clojure.spec.alpha :as s]))
+;; TODO 桥接 tools.log, 包一层门面，不要重新做
 
 (s/def ::log-level #{:trace :debug :info :warn :error })
 

@@ -12,7 +12,8 @@ import java.util.Objects;
 
 /**
  * DB 操作日志：<b>{@code byte[] metadata} 的标准规格</b>，只起审计作用。
- * 与 {@link Oplog} 完全不同：Oplog 是数据变换、参与重建；DBLog 不参与任何
+ * 与 {@link Oplog} 完全不同：Oplog 序列经 {@link DataItemDiff} 包装后参与
+ * 重建；DBLog 不参与任何
  * 重建或一致性判定，DBManager 原样保真、只写不解释。
  *
  * <p><b>编码格式（V1，大端，固定 UTF-8）</b>：

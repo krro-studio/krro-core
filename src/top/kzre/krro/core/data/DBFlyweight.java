@@ -47,6 +47,14 @@ public final class DBFlyweight {
     private final ExecutorService sync = Executors.newSingleThreadExecutor();
     private volatile Throwable syncFailure;
 
+    /**
+     * 路径失效判据的独立缓存：<b>不与 {@link DBMemoryState#getTransitions()}
+     * 的重量级 DataDiff 缓存连通</b>，不进 {@link DBSession} 配置、不与
+     * {@code maxDiffCacheSize} 联动、不参与 CAS 与乐观锁。纯派生、可丢弃，
+     * 随 Flyweight 生灭。
+     */
+    private final DBPathVerdictCache pathVerdicts = new DBPathVerdictCache();
+
     // ── 可配置化：四对 getter/setter 的共享落点，默认值 100 / true / true / false ──
     private volatile int maxDiffCacheSize = 100;
     private volatile boolean autoPrune = true;
@@ -75,12 +83,18 @@ public final class DBFlyweight {
                     r.getError());
         }
         state.set(DBMemoryState.initial(r.getState(), r.getHead()));
+        // 判据窗口锚定当前 CHECKPOINT 基线：窗口只记本 Flyweight 生命周期
+        // 内发生的 commit，纯内存、不查盘。
+        pathVerdicts.reset(DBSnapshotPointer.memoryCheckpoint(r.getHead().getCheckpoint()));
     }
 
     public Keyword getId() { return id; }
     public DBSpec getSpec() { return spec; }
     public DBManager getManager() { return manager; }
     public DBMemoryState state() { return state.get(); }
+
+    /** 独立判据窗口；自动压缩 / checkpoint 清理都<b>不</b>清空它（只 reset）。 */
+    public DBPathVerdictCache pathVerdicts() { return pathVerdicts; }
 
     /** CAS 提交共享内存态；指针不匹配返回 false，由 Session 转成乐观锁失败。 */
     public boolean compareAndSet(DBMemoryState expected, DBMemoryState next) {
@@ -210,6 +224,7 @@ public final class DBFlyweight {
     }
 
     void dispose() {
+        pathVerdicts.clear();
         drainAndConsume();     // 关闭前排空，绝不留下半条未结案的刷盘
         refCount.set(DISPOSED);
         sync.shutdown();

@@ -1,9 +1,9 @@
 package top.kzre.krro.core.data;
 
-import clojure.lang.Keyword;
+import java.util.List;
 
 /**
- * 数据库操作 Session：一次 {@link Databases#createSession(Keyword)} 一个实例，
+ * 数据库操作 Session：一次 {@link Databases#createSession(clojure.lang.Keyword)} 一个实例，
  * 状态比 git 简化很多：整体按一个 diff 管理、粒度较粗，默认实现没有语义
  * 感知，只有结构 diff 的能力。
  *
@@ -37,13 +37,21 @@ import clojure.lang.Keyword;
  * 到达的状态，显式从 DBManager 同步查权威态；手里没持有的 diff，从
  * DBManager 查迁移序列；走哪条路由 {@link DBStats} 决策。
  *
+ * <p><b>不做物化缓存</b>：{@link IProxy#materialize()} 的缓存由用户在求值
+ * 过程中自行管理（缓存的生命周期归 UI 组件 / 订阅 / 帧），本层只提供
+ * <b>失效判据</b> {@link #pathChanged}。判据零物化、只读结构元数据，
+ * 其结论另由 {@link DBPathVerdictCache} 独立缓存——那个缓存只存短路径与
+ * 三态结论，与重量级 DataDiff 缓存不连通、不共享上限。
+ *
  * <p><b>可配置化</b>：实例是固定实现，不需要工厂策略化或依赖注入。四个
  * 开关直接提到本接口上，语义作用于<b>共享的 {@link DBFlyweight}</b>——任一
  * 实例 set，同 id 全部实例 get 到同一份值，配置随 Flyweight 生灭，不落盘、
  * 不跨进程、不进 SPI。默认值见各 setter 的说明。
  *
  * <p>结果一律用顶层唯一定义、{@code DB} 前缀的专属类，无泛型、不返回裸
- * 数据；失败与失效不向外抛异常。
+ * 数据；失败与失效不向外抛异常。<b>唯一例外是 {@link #pathChanged}</b>：
+ * 只读失效判据直接返回 {@link DBPathStatus} 枚举，失败一律 UNKNOWN，
+ * 不需要结果类包装。
  */
 public interface DBSession extends AutoCloseable {
 
@@ -119,6 +127,12 @@ public interface DBSession extends AutoCloseable {
      * 但那是造对象、不是「在某分支的任意基点提交」。本系统同理——AOF 的分支
      * 是父指针逼出来的，没有 branch 抽象，所以这里只接受当前 HEAD 作为读点。
      *
+     * <p><b>无变化不提交</b>：Session 内求出的 ops 为空即数据没变化，返回
+     * {@link DBUpdateResult#noChange()} —— {@code isSuccess()==false} 但
+     * {@code error} 为 null，是「失败，但不是异常」；不产生 Commit、不写
+     * 审计记录、不触发刷盘、不推进 HEAD 与内存态。这与乐观锁冲突、刷盘
+     * 故障等真正的异常失败由 {@code error} 区分开。
+     *
      * <p>{@code meta} 是审计元信息参数类（message / email / username），
      * 由 Session 原样转交 {@link DBManager#commit}；DBManager 据此按
      * {@link DBLog} V1 规格生成 COMMIT 审计记录并在成功结果中返回。
@@ -169,6 +183,41 @@ public interface DBSession extends AutoCloseable {
 
     /** 整个状态历史查询：Checkpoint/Commit/DataDiff 树林。 */
     DBHistoryResult log();
+
+    /**
+     * <b>物化缓存的失效判据</b>：给定 {@code path} 与观测点
+     * {@code observedAt}，回答「从观测点到当前 {@link #head()} 的这段迁移
+     * 是否触及该路径」，<b>直接返回 {@link DBPathStatus} 三态</b>：
+     * 不套结果类、不附带步数或别的数据。
+     *
+     * <p><b>只判结构、零物化、<u>零 IO</u></b>：不调
+     * {@link IProxy#materialize()}、不读 blob、不碰 {@code IDataType}、
+     * <b>不查 {@link DBManager}</b>。判据从 {@link DBPathVerdictCache} 的
+     * 内存窗口直接算出——窗口记「最近改变路径」，每次 update 一次 put
+     * 即 O(1) 增量维护；能记忆的就判定，记忆不到的返回 UNKNOWN，
+     * 不退化成查盘。用户据此决定复用还是重新物化，并把观测点更新为
+     * 当前 HEAD。{@link DBPathStatus#UNCHANGED} 保证一定没触及，
+     * {@link DBPathStatus#CHANGED} 允许 {@code A → B → A} 的 false positive；
+     * {@link DBPathStatus#UNKNOWN} 是能力边界（观测点不可靠、跨 CHECKPOINT、
+     * 路径元数据不可用），必须按 CHANGED 处理，不是 {@code error}。
+     *
+     * <p><b>path 相交规则</b>：与 op 路径双向前缀相交——路径本身、其子树
+     * 内发生变换、或其祖先被整体替换/删除，都算触及；兄弟分支不算。元素
+     * 整数归一 long、浮点归一 double，与封闭标量 tag 一致。kind 不豁免：
+     * {@code :diff} 同样可能改变叶子值。
+     *
+     * <p><b>失败一律 {@link DBPathStatus#UNKNOWN}</b>：刷盘失败、参数非法、
+     * DBManager 查询失败、路径元数据不可用、乃至内部异常，都不抛异常、
+     * 不返回 error，统一由 UNKNOWN 承担——最坏结果只是重新求值一次，
+     * 不会有正确性问题，因此不需要结果类包装。UNKNOWN 必须按 CHANGED
+     * 处理，禁止静默降级成 UNCHANGED。
+     *
+     * <p>结论在 {@link DBPathVerdictCache} 里 memoize：key 含观测点与 HEAD 的
+     * <b>节点位置</b>（sha 不参与），HEAD 一换自然换 key，无需失效协议；
+     * UNKNOWN 不缓存。窗口与结论缓存都<b>不与
+     * {@link #getMaxDiffCacheSize()} 联动</b>。
+     */
+    DBPathStatus pathChanged(List<Object> path, DBSnapshotPointer observedAt);
 
     /** 释放本实例对 Flyweight 的占用，幂等；内部排空刷盘队列，不向外抛异常。 */
     @Override void close();

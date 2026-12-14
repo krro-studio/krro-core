@@ -11,3 +11,9 @@ krro-core.iml
 
 .clj-kondo/
 target/
+
+
+lib/
+out/
+
+.nrepl-port

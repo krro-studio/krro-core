@@ -2,7 +2,7 @@ package top.kzre.krro.core.data;
 
 import clojure.lang.Keyword;
 
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -23,8 +23,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 持有的双向 {@link DataDiff}，没有则取 {@link DBDiffSequence}，并按
  * {@link DBStats} 判定是否改为显式查询权威态。
  *
- * <p>ops 的求取与应用一律经 {@link Databases.DatabaseDiffSpec}（Clojure 作为
- * {@link IDiff} 实现者供能），本类不解释 ops、不认识 Clojure 类。
+ * <p>变换的求取与应用一律经 {@link Databases} 两个公开 create 方法拿到
+ * {@link DataItemDiff}（Clojure 作为 {@link IDiff} 实现者供能），本类只调
+ * {@code apply} / {@code inverse} / {@code isEmpty}，不解释 ops、不碰裸
+ * {@code List<Oplog>}、不认识 Clojure 类。
  *
  * <p><b>可配置化，不策略化</b>：四对 getter/setter 直接委托共享的
  * {@link DBFlyweight}；缓存上限、自动清理、线性缓存、checkpoint 时清理
@@ -86,17 +88,13 @@ final class DBSessionImpl implements DBSession {
         return new DBOptimisticLockException(expected, flyweight.state().getPointer());
     }
 
-    private DataItem applyOps(List<Oplog> ops, boolean forward, DataItem base) {
-        return Databases.spec().applyOps(getSpec().getTypes(), ops, forward, base);
-    }
-
     private DBSpec getSpec() { return flyweight.getSpec(); }
 
-    /** 把一组 ops 包成可双向 apply 的 DataDiff（java8 lambda，不新增类）。 */
-    private DataDiff<DataItem> asDiff(List<Oplog> ops, boolean forwardIsApply) {
-        return new DataDiff<>(
-                t -> applyOps(ops, forwardIsApply, t),
-                t -> applyOps(ops, !forwardIsApply, t));
+    /** 把一个 DataItemDiff 包成可双向 apply 的 DataDiff（java8 lambda，不新增类）。 */
+    private DataDiff<DataItem> asDiff(DataItemDiff d, boolean forwardIsApply) {
+        DataItemDiff fwd = forwardIsApply ? d : d.inverse();
+        DataItemDiff bwd = forwardIsApply ? d.inverse() : d;
+        return new DataDiff<>(fwd::apply, bwd::apply);
     }
 
     /**
@@ -166,8 +164,13 @@ final class DBSessionImpl implements DBSession {
         if (!samePosition(cur.getPointer(), base)) return DBUpdateResult.fail(conflict(base));
 
         // diff 在 Session 内：用户只交目标状态，不交 Oplog、不需要自己 diff。
-        List<Oplog> ops = Databases.spec().diff(
-                getSpec().getTypes(), Arrays.asList(cur.getCurrent(), next));
+        // 拿到的是数据库级 DatabaseDiff 标记，类型上区分根与单个数据项；
+        // ops 只由实现层履约时从 getOps 取。
+        DatabaseDiff d = Databases.createDatabaseDiff(
+                getSpec().getTypes(), cur.getCurrent(), next);
+        // 恒等变换 = 无变化：不提交、不记日志、不触发刷盘，也不动内存态。
+        // 失败但不是异常——error 为 null，调用方按一次空操作拒绝处理。
+        if (d == null || d.isEmpty()) return DBUpdateResult.noChange();
         // 无 sha 的不可靠内存指针：异步刷盘拿到 SHA 后由 Flyweight 内部升级。
         // base 可能是 CHECKPOINT 基线指针（commit == null），此时该基线下的
         // 首个 Commit 从 0 起预分配；idNumber 是 id 不是索引，正式指针由
@@ -176,19 +179,23 @@ final class DBSessionImpl implements DBSession {
                 : base.getCommit().getIdNumber() + 1;
         DBSnapshotPointer newPointer = DBSnapshotPointer.memory(
                 base.getCheckpoint(), new CommitId(nextCommitNum));
-        DataItem nextCurrent = applyOps(ops, true, cur.getCurrent());
+        DataItem nextCurrent = d.apply(cur.getCurrent());
         Map<DBSnapshotPointer, DataDiff<DataItem>> transitions = new LinkedHashMap<>();
         // 手里持有「回到 base」的 diff（apply 即 undo 方向），供 jump 双向用
-        transitions.put(base, asDiff(ops, false));
+        transitions.put(base, asDiff(d, false));
         DBMemoryState nextState = cur.at(nextCurrent, newPointer, bounded(cur, transitions));
         if (!flyweight.compareAndSet(cur, nextState)) {
             return DBUpdateResult.fail(conflict(base));
         }
 
+        // O(1) 窗口记账：本次 update 改变了哪些路径，一次 put 即可。
+        // 判据此后直接从窗口算，不需要向 DBManager 查盘。
+        flyweight.pathVerdicts().record(base, newPointer, pathsOf(d));
+
         final DBSnapshotPointer parent = base;
         flyweight.syncSubmit(() -> {
             DBCommitResult r = flyweight.getManager().commit(
-                    getId(), parent, ops, meta);
+                    getId(), parent, d, meta);
             if (!r.isSuccess()) {
                 flyweight.reportSyncFailure(r.getError());
             } else {
@@ -250,6 +257,28 @@ final class DBSessionImpl implements DBSession {
             return DBJumpResult.fail(conflict(from));
         }
         return DBJumpResult.ok(str.getHead());
+    }
+
+    @Override
+    public DBPathStatus pathChanged(List<Object> path, DBSnapshotPointer observedAt) {
+        // 纯内存窗口判据：不 drain、不查 DBManager、不物化。
+        // 能记忆的直接算，记忆不到的由窗口返回 UNKNOWN；异常同样 UNKNOWN。
+        try {
+            return flyweight.pathVerdicts().status(observedAt, head(), path);
+        } catch (Exception e) {
+            return DBPathStatus.UNKNOWN;
+        }
+    }
+
+    /** 本次 update 触及的 op 路径（结构元数据，不物化、不解释 ops 内容）。 */
+    private static List<List<Object>> pathsOf(DataItemDiff d) {
+        List<List<Object>> ps = new ArrayList<>();
+        List<Oplog> ops = d.getOps();
+        if (ops == null) return ps;
+        for (Oplog op : ops) {
+            if (op != null && op.getPath() != null) ps.add(op.getPath());
+        }
+        return ps;
     }
 
     /** 手里那份 diff 的反向视图：apply 回退、undo 前进。 */
@@ -332,6 +361,9 @@ final class DBSessionImpl implements DBSession {
         DBSnapshotPointer p = cur.getPointer();
         DBSnapshotPointer upgraded = r.getHead();
         flyweight.compareAndSet(cur, cur.withPointer(upgraded));
+        // HEAD 已移到新 CHECKPOINT：窗口起点前移，旧 CHECKPOINT 内的记账作废，
+        // 结论缓存作为历史事实保留。
+        flyweight.pathVerdicts().reset(upgraded);
 
         // checkpoint 已把 HEAD 移到新 CHECKPOINT，旧 CHECKPOINT 不再受共同
         // 规则 1 保护：按配置清掉旧段全部 COMMIT（含发散出去的旁支），

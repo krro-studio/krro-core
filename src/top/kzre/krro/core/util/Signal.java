@@ -38,19 +38,19 @@ import java.util.function.Consumer;
  * 仍更新 value，但保持 DIRTY。下次 deref 触发新一轮计算。
  * 即保证 deref 当时的最新值，如果由于异步被更新了，不做处理，仅仅保持脏状态
  */
-public final class Signal implements IDeref {
+public final class Signal<T> implements IDeref {
     @FunctionalInterface
-    public interface SyncComputeFn {
-        Object compute(Object[] inputValues);
+    public interface SyncComputeFn<T> {
+        T compute(Object[] inputValues);
     }
 
     @FunctionalInterface
-    public interface AsyncComputeFn {
+    public interface AsyncComputeFn<T> {
         /**
          * @param inputValues 依赖的当前值数组
          * @param submit      计算完成后调用，提交结果
          */
-        void compute(Object[] inputValues, Consumer<Object> submit);
+        void compute(Object[] inputValues, Consumer<T> submit);
     }
 
     private static final int DIRTY     = 0;
@@ -60,8 +60,9 @@ public final class Signal implements IDeref {
     private static final int DETACHED  = 1;
     private static final int DISPOSED  = 2;
 
-    private final SyncComputeFn  syncFn;
-    private final AsyncComputeFn asyncFn;
+    private final SyncComputeFn<T>  syncFn;
+    private final AsyncComputeFn<T> asyncFn;
+    @SuppressWarnings("rawtypes")
     private final Signal[]       inputs;
 
     // 全部在 writeLock 内修改
@@ -73,6 +74,7 @@ public final class Signal implements IDeref {
     private final Object writeLock = new Object();
 
     // 锁外修改（并发集合自身线程安全）
+    @SuppressWarnings("rawtypes")
     private final Set<Signal>                         dependents = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<Object, Runnable> watches    = new ConcurrentHashMap<>();
 
@@ -82,22 +84,36 @@ public final class Signal implements IDeref {
     // 构造
     // ═══════════════════════════════════════════════
 
-    private Signal(SyncComputeFn syncFn, AsyncComputeFn asyncFn, Signal[] inputs) {
+    @SuppressWarnings("rawtypes")
+    private Signal(SyncComputeFn<T> syncFn, AsyncComputeFn<T> asyncFn, Signal[] inputs) {
         this.syncFn  = syncFn;
         this.asyncFn = asyncFn;
         this.inputs  = inputs == null ? new Signal[0] : inputs;
         for (Signal in : this.inputs) {
+            //noinspection unchecked
             in.dependents.add(this);
         }
     }
 
-    public static Signal sync(SyncComputeFn f, Signal... inputs)  { return new Signal(f, null, inputs); }
-    public static Signal async(AsyncComputeFn f, Signal... inputs) { return new Signal(null, f, inputs); }
-    public static Signal source(SyncComputeFn getter)              { return new Signal(getter, null, new Signal[0]); }
+
+
+    public static <V> Signal<V> sync(SyncComputeFn<V> f,
+                                     @SuppressWarnings("rawtypes") Signal... inputs)
+    { return new Signal<>(f, null, inputs); }
+    public static <V> Signal<V> async(AsyncComputeFn<V> f,
+                                      @SuppressWarnings("rawtypes") Signal... inputs)
+    { return new Signal<>(null, f, inputs); }
+    public static <V> Signal<V> source(SyncComputeFn<V> getter)
+    { return new Signal<>(getter, null, new Signal[0]); }
 
     // ═══════════════════════════════════════════════
     // deref
     // ═══════════════════════════════════════════════
+
+    @SuppressWarnings("unchecked")
+    public T get(){
+        return (T) deref();
+    }
 
     @Override
     public Object deref() {
@@ -170,6 +186,7 @@ public final class Signal implements IDeref {
         for (Runnable w : watches.values()) {
             try { w.run(); } catch (Throwable ignored) {}
         }
+        //noinspection rawtypes
         for (Signal dep : dependents) {
             if (dep.lifecycle == ATTACHED) {
                 dep.markDirty();
@@ -194,6 +211,7 @@ public final class Signal implements IDeref {
         for (Runnable w : watches.values()) {
             try { w.run(); } catch (Throwable ignored) {}
         }
+        //noinspection rawtypes
         for (Signal dep : dependents) {
             if (dep.lifecycle == ATTACHED) {
                 dep.markDirty();
@@ -216,10 +234,12 @@ public final class Signal implements IDeref {
             }
         }
         if (changed) {
+            //noinspection rawtypes
             for (Signal in : inputs) in.dependents.remove(this);
         }
     }
 
+    @SuppressWarnings({"rawtypes", "unchecked"})
     public void attach() {
         boolean changed = false;
         synchronized (writeLock) {
@@ -282,7 +302,9 @@ public final class Signal implements IDeref {
     public boolean isAttached() { return lifecycle == ATTACHED; }
     public boolean isDetached() { return lifecycle == DETACHED; }
     public Object  peekValue()  { return value; }
+    @SuppressWarnings("rawtypes")
     public Signal[] getInputs() { return inputs; }
+    @SuppressWarnings("rawtypes")
     public Set<Signal> getDependents() { return dependents; }
     public int watchCount()     { return watches.size(); }
 }
