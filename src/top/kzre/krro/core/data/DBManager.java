@@ -74,11 +74,13 @@ public interface DBManager {
 
     /**
      * 4. Commit（履约面，由 Session 调用）：{@code diff} 是 Session 内求出的
-     * 结构 diff，以 {@link DataItemDiff} 接口表达；<b>不收裸
+     * <b>完全数据库数据的提交</b>，故声明 {@link DatabaseDiff} 而非通用
+     * {@link DataItemDiff}——履约面期待的就是数据库根级变换，类型上直接
+     * 挡住单个数据项的 diff 被写进 AOF。<b>不收裸
      * {@code List<Oplog>}</b>，ops 只在实现层写盘时由
      * {@link DataItemDiff#getOps()} 取出编码。{@code meta} 是<b>审计元信息参数类</b>
      * {@link DBLogMeta}（message / email / username）。DBManager 据此按
-     * {@link DBLog} V1 规格生成 {@link DBLog.Kind#COMMIT} 审计记录并编进同一
+     * {@link DBLog} 审计值按布局版本的编码标准编进同一
      * 条 AOF 物理记录（共享整条 CRC），成功时由 {@link DBCommitResult#getLog()}
      * 返回该日志。
      *
@@ -103,7 +105,7 @@ public interface DBManager {
      * message</b>（Checkpoint 是可定位的版本，与 git 的版本 message 约定一致）；
      * 不满足时以 {@link DBCheckpointResult} 的 {@code error} 返回、不执行归档。
      * COMMIT 不强制 message。成功时 {@link DBCheckpointResult#getLog()} 返回按
-     * {@link DBLog} V1 规格生成的 {@link DBLog.Kind#CHECKPOINT} 日志。
+     * 按布局版本的编码标准生成的 {@link DBLog.Kind#CHECKPOINT} 日志。
      *
      * <p>新 {@link CheckpointId} 的 {@link CheckpointId#getOrigin()} 就是
      * {@code base}：这条 Checkpoint 溯源边保留了历史先后顺序，压缩挖掉

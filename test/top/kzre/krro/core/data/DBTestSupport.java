@@ -98,17 +98,18 @@ final class DBTestSupport {
 
     /**
      * 只做一层 map 的结构 diff：逐键产出 REPLACE op，路径为 [key]。
-     * SPI 只有 diff(old, next) 一个方法；返回的 {@link DatabaseDiff} 把 ops
-     * 包装在接口后面，提供 apply / inverse / getOps / isEmpty。
+     * SPI 只有 diff(old, next) 一个方法；求出的 ops 直接交给
+     * {@link Databases#wrapDataItemDiff} 包装成 core 唯一的结构应用器，夹具不再自写
+     * 第二份 apply / inverse 实现。
      */
     static final class JavaDiffSpec implements Databases.DatabaseDiffSpec {
         @Override
         public DataItemDiff diff(DataTypeRegistry types, DataItem old, DataItem next) {
             // types 由 SPI 签名要求；纯结构 diff 不依赖类型集
-            return new StructDiff(diffOps(types, old, next));
+            return Databases.wrapDataItemDiff(types, diffOps(types, old, next));
         }
 
-        /** 求封闭 ops 序列；StructDiff.apply/inverse 都据此单步应用。 */
+        /** 求封闭 ops 序列；应用与反向一律由 core 的 wrap 应用器承担。 */
         static List<Oplog> diffOps(DataTypeRegistry types, DataItem old, DataItem next) {
             Map<?, ?> om = asMap(old), nm = asMap(next);
             List<Oplog> ops = new ArrayList<>();
@@ -126,50 +127,10 @@ final class DBTestSupport {
             return ops;
         }
 
-        /** ops 的包装：DataItemDiff 接口表达，不把裸列表当跨桥 API。 */
-        static final class StructDiff implements DatabaseDiff {
-            private final List<Oplog> ops;
-            StructDiff(List<Oplog> ops) { this.ops = ops; }
-            @Override public DataItem apply(DataItem base) { return applyOps(ops, true, base); }
-            @Override public DataItemDiff inverse() { return new BackwardDiff(ops); }
-            @Override public List<Oplog> getOps() { return ops; }
-            @Override public boolean isEmpty() { return ops.isEmpty(); }
-        }
-
-        private static final class BackwardDiff implements DataItemDiff {
-            private final List<Oplog> ops;
-            BackwardDiff(List<Oplog> ops) { this.ops = ops; }
-            @Override public DataItem apply(DataItem base) { return applyOps(ops, false, base); }
-            @Override public DataItemDiff inverse() { return new StructDiff(ops); }
-            @Override public List<Oplog> getOps() { return ops; }
-            @Override public boolean isEmpty() { return ops.isEmpty(); }
-        }
-
+        /** 夹具内部便利：委托 core 唯一的 Java 结构应用器，不自写第二份。 */
         static DataItem applyOps(List<Oplog> ops, boolean forward, DataItem base) {
-            LinkedHashMap<Object, Object> m = new LinkedHashMap<>(asMap(base));
-            List<Oplog> ordered = new ArrayList<>(ops);
-            if (!forward) Collections.reverse(ordered);
-            for (Oplog op : ordered) {
-                DataItem replacement = forward ? op.getNewItem() : op.getOldItem();
-                if (op.getPath().isEmpty()) {
-                    return replacement == null ? emptyMap() : replacement;
-                }
-                Object k = op.getPath().get(0);
-                switch (op.getKind()) {
-                    case INSERT:
-                        if (forward) m.put(k, op.getNewItem()); else m.remove(k);
-                        break;
-                    case DELETE:
-                        if (forward) m.remove(k); else m.put(k, op.getOldItem());
-                        break;
-                    case REPLACE:
-                        m.put(k, replacement);
-                        break;
-                    default:
-                        throw new IllegalStateException("夹具不支持 DIFF op");
-                }
-            }
-            return DataItem.map(m);
+            DataItemDiff d = Databases.wrapDataItemDiff(TYPES, ops);
+            return (forward ? d : d.inverse()).apply(base);
         }
 
         private static Map<?, ?> asMap(DataItem i) {
@@ -241,7 +202,7 @@ final class DBTestSupport {
         }
 
         private DBLog makeLog(DBLog.Kind kind, DBSnapshotPointer p, DBLogMeta meta) {
-            return DBLog.V1.builder().pointer(p).kind(kind)
+            return DBLog.builder().pointer(p).kind(kind)
                     .meta(meta == null ? DBLogMeta.empty() : meta).build();
         }
 
@@ -293,7 +254,7 @@ final class DBTestSupport {
 
         @Override public DBCommitResult commit(Keyword id, DBSnapshotPointer parent,
                                                DatabaseDiff diff, DBLogMeta meta) {
-            // 履约面编码出口：ops 只在这里从 DataItemDiff 接口取出
+            // 履约面编码出口：ops 只在这里从接口取出（DatabaseDiff 是 DataItemDiff 子类型）
             List<Oplog> ops = diff.getOps();
             St s = st(id);
             s.commitCalls.incrementAndGet();

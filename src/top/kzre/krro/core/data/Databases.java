@@ -141,6 +141,30 @@ public final class Databases {
         return spec().diff(types, old, next);
     }
 
+    /**
+     * <b>求值的反向入口</b>：把读盘得到的一段 {@link Oplog} 序列包装回
+     * {@link DataItemDiff}，供 impl 侧构造权威态、{@link DBDiffSequence} 的
+     * steps 与 {@link DBCommitNode} 的 {@link DataDiff} 载荷。
+     *
+     * <p>两个 create 是「给两个状态，求变换」；本方法是「已有变换的结构
+     * 描述，恢复求值能力」。它<b>不是新的抽象层</b>：返回的是 core 唯一
+     * 的 final 结构应用器 {@link DataItemDiffImpl}。{@code data.clj} 只计算
+     * ops、把结果直接交给本方法包装，不再自带第二份应用器；不调用 Clojure
+     * 运行时、不给 {@link DatabaseDiffSpec} 加第二个方法、不让 impl 自己
+     * 解释 ops 语义。
+     *
+     * <p>ops 只在<b>履约面边界</b>以列表形态出现（AOF 解码产物），包装后
+     * 求值侧一律走 {@code apply} / {@code inverse}，与
+     * {@link DataItemDiff#getOps()} 作为「写盘编码出口」的口径对称。
+     *
+     * <p>返回通用 {@link DataItemDiff} 而非 {@link DatabaseDiff}：读盘恢复的
+     * 是结构变换，数据库根级标记只能由
+     * {@link #createDatabaseDiff} 这一唯一暴露点给出。
+     */
+    public static DataItemDiff wrapDataItemDiff(DataTypeRegistry types, List<Oplog> ops) {
+        return new DataItemDiffImpl(types, ops);
+    }
+
     // ─────────────────── DBManager：显式安装 + SPI 回退 ───────────────────
 
     /** 全局唯一的 DBManager，CAS 保证只写入一次。 */

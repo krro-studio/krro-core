@@ -135,7 +135,7 @@ public interface DBSession extends AutoCloseable {
      *
      * <p>{@code meta} 是审计元信息参数类（message / email / username），
      * 由 Session 原样转交 {@link DBManager#commit}；DBManager 据此按
-     * {@link DBLog} V1 规格生成 COMMIT 审计记录并在成功结果中返回。
+     * 生成 COMMIT 审计值并在成功结果中返回；编码标准由 DBManager 的布局版本决定。
      */
     DBUpdateResult commit(DBSnapshotPointer base, DataItem next, DBLogMeta meta);
 

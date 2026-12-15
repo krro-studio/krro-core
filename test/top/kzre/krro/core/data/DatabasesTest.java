@@ -106,37 +106,38 @@ class DatabasesTest {
         assertEquals(1L, at(dd.inverse().apply(next), "a"), "inverse 双向可 apply");
     }
 
-    @Test void dblogV1SpecEncodesPointerKindAndAuditFields() {
+    @Test void dblogIsAnAuditValueWithoutEncodingResponsibility() {
         DBSnapshotPointer p = DBSnapshotPointer.reliable(
                 new CheckpointId(3L), new CommitId(7L), "sha-77");
-        DBLog log = DBLog.V1.builder().pointer(p).kind(DBLog.Kind.CHECKPOINT)
+        DBLog log = DBLog.builder().pointer(p).kind(DBLog.Kind.CHECKPOINT)
                 .meta(DBLogMeta.checkpoint("release", "dev@krro", "dev")).build();
-        assertEquals(1, log.version());
-        assertArrayEquals(DBLog.MAGIC, "KRDB".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        assertEquals(DBLog.Kind.CHECKPOINT, log.getKind());
+        assertEquals(p, log.getPointer());
+        assertEquals("release", log.getMessage());
+        assertEquals("dev@krro", log.getEmail());
+        assertEquals("dev", log.getUsername());
+        assertNotNull(log.getTimestamp());
+        // 值对象不可变：Date 防御性拷贝
+        log.getTimestamp().setTime(0L);
+        assertNotEquals(0L, log.getTimestamp().getTime());
+        assertEquals(DBLog.Kind.COMPACT, DBLog.Kind.of(3));
+        assertNull(DBLog.Kind.of(99));
 
-        DBLogResult ok = DBLog.decode(log.encode());
-        assertTrue(ok.isSuccess());
-        DBLog restored = ok.getLog();
-        assertEquals(DBLog.Kind.CHECKPOINT, restored.getKind());
-        assertEquals(p, restored.getPointer());
-        assertEquals("release", restored.getMessage());
-        assertEquals("dev@krro", restored.getEmail());
-        assertEquals("dev", restored.getUsername());
-        assertNotNull(restored.getTimestamp());
-
-        // CHECKPOINT 类日志通常就是基线指针：commit 字段编成 -1
-        DBLog base = DBLog.V1.builder()
+        DBLog base = DBLog.builder()
                 .pointer(DBSnapshotPointer.reliableCheckpoint(new CheckpointId(3L), "cp-sha"))
                 .kind(DBLog.Kind.CHECKPOINT).build();
-        DBLogResult br = DBLog.decode(base.encode());
-        assertTrue(br.isSuccess());
-        assertNull(br.getLog().getPointer().getCommit());
-        assertTrue(br.getLog().getPointer().isCheckpoint());
+        assertNull(base.getPointer().getCommit());
+        assertTrue(base.getPointer().isCheckpoint());
+        assertNull(base.getMessage());
 
-        DBLogResult corrupt = DBLog.decode(new byte[4]);
-        assertFalse(corrupt.isSuccess(), "损坏块以 error 表达，不抛异常");
-        assertNotNull(corrupt.getError());
-        assertFalse(DBLog.decode(null).isSuccess());
+        // 编码责任不在 core：版本 / MAGIC / encode / decode 都不属于 DBLog
+        assertFalse(java.util.Arrays.stream(DBLog.class.getDeclaredMethods())
+                .anyMatch(m -> m.getName().equals("version")
+                        || m.getName().equals("encode")
+                        || m.getName().equals("decode")));
+        assertFalse(java.util.Arrays.stream(DBLog.class.getDeclaredFields())
+                .anyMatch(f -> f.getName().equals("MAGIC")
+                        || f.getName().equals("V1_VERSION")));
     }
 
     @Test void resultClassesAndPointerValueClassesAreWellFormed() {

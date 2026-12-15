@@ -3,12 +3,13 @@
 
    ## 定位
 
-   Clojure 侧退化为 `IDiff` 框架的实现者：只保留 diff 求值与 ops
-   应用的纯函数，不再定义协议、record，也不持有任何内存态。
+   Clojure 侧退化为 `IDiff` 框架的实现者：只保留 diff 求值纯函数与值树
+   边界转换；ops 的结构应用下沉到 krro-core 的 Java 结构应用器
+   `DataItemDiffImpl`，不再定义协议、record，也不持有任何内存态。
 
    原三个 record 的全部语义已上提到 krro-core 的 Java 契约：
      DiffEntry    → top.kzre.krro.core.data.DBTransform
-     DiffHistory → top.kzre.krro.core.data.DBHistoryTree（DBManager 历史树林）
+     DiffHistory → top.kzre.krro.core.data.DBHistoryForest（DBManager 历史树林）
      Database     → top.kzre.krro.core.data.DBSession
                     （getCurrent / getCheckpoint / getHistory / getTip）
 
@@ -28,29 +29,36 @@
 
    合法值 = DataItem 叶子 + 裸 java.util.Map / java.util.List 容器（糖，
    减少对象构造）；顶层签名固定为 DataItem，四态 DataKind 缺一即不充分。
-   ->value / value->data 只在值树边界做一次显式转换。
+   value->data 把容器展开成 Clojure 持久化容器供 diff-at 递归（唯一一次
+   显式转换）；->value 只在返回方向把裸叶子包回 DataItem，容器保持
+   PersistentMap / PersistentVector 原实现，不做 List→List / Map→Map
+   的同形态拷贝。
 
    ## diff 与 ops
 
    diff-at 递归求 old → new，产出封闭 Java 类型 Oplog 的向量；Oplog 同时
-   是内存执行形态与盘形态：op-apply 按 .getKind 分派，path = [] 表示整棵
-   树的根替换（REPLACE / DIFF），必须显式整体替换，不能委托 assoc-in /
-   update-in（空 path 会以 nil 为 key 写一层 map）；DIFF 直接取 .getDiff()
-   拿 DataDiff 走 .apply / .undo，不做字节往返；typeKey 只作落盘序列化标识。
-   forward 全序由 sort-ops-forward 保证，backward 严格逆序。
+   是内存执行形态与盘形态。求出的 ops 直接交给 Databases/wrapDataItemDiff 包装成
+   DataItemDiff（Java 侧 DataItemDiffImpl 唯一实现）：排序、正/反向、根
+   路径分派、DIFF 的 DataDiff.apply/undo、值树包装全在 Java 一份里完成；
+   typeKey 只作落盘序列化标识。Clojure 的 PersistentMap / PersistentVector
+   本就实现 java.util.Map / java.util.List，无需任何容器类型转换。
 
    ## 对外接口（Java，同包）
 
-   Databases 是唯一门面，用 RT.var 保留出本 ns 的 db-diff-spec；本 ns 绑定
-   Databases$DatabaseDiffSpec，供能 createDatabaseDiff / createDataItemDiff
-   （两个 Diff 接口的 Clojure 实现）、Session 内求 diff、以及 ops 的单步
-   应用 applyOps。高频判定与物化走 Databases/isProxy / Databases/realize，
-   不经过 Clojure 函数或宏。
+   Databases 是唯一门面，用 RT.var 保留出本 ns 的 db-diff-spec；本 ns 绑定的
+   Databases$DatabaseDiffSpec 只有 diff(old, next) 一个方法：求二元变换，返回
+   DataItemDiff 接口表达的对象。DatabaseDiff 是数据库级契约标记，只在
+   Databases/createDatabaseDiff 这一门面暴露点返回；ops 被包装在 DataItemDiff
+   后面，不再
+   作为裸列表跨桥暴露；求值走 apply、反向走 inverse、无变化走 isEmpty，
+   getOps 只供履约面写盘编码。高频判定与物化走 Databases/isProxy /
+   Databases/realize，不经过 Clojure 函数或宏。
 
    IDiff / DataDiff / IDataType / IProxy / Oplog / DataItem 均为封闭 Java
    类型集；krro-platform 只做实现，Clojure 对插件化架构无感。"
-  (:import [top.kzre.krro.core.data DataDiff DataItem DataItemDiff DatabaseDiff DataKind DataTypeRegistry
-          Databases Databases$DatabaseDiffSpec IDataType IProxy Oplog]))
+  (:import (java.util List)
+           [top.kzre.krro.core.data DataDiff DataItem DataItemDiff DatabaseDiff DataKind DataTypeRegistry
+                                    Databases Databases$DatabaseDiffSpec IDataType IProxy Oplog]))
 
 ;; ══════════════════════════════════════════
 ;; 对外接口（Java，同包：IDiff / DataDiff / IDataType / IProxy）
@@ -69,28 +77,11 @@
 ;;   (Oplog/delete  path (->data-item v))
 ;;   (Oplog/replace path (->data-item old) (->data-item new))
 ;;   (Oplog/diff    path typeKey <DataDiff 实例>)
-;; Oplog 同时是内存执行形态与盘形态：op-apply 按 .getKind 分派，:diff 直接取
-;; .getDiff() 拿 DataDiff 走 .apply / .undo，不做字节往返；typeKey 只作落盘
-;; 序列化标识，内存执行不读取它。op 的 old/new 顶层是 DataItem，容器项用
-;; MAP / VECTOR 标注「非叶子」，其内部子项是合法值（DataItem 叶子或裸
-;; java.util.Map / java.util.List 容器），由 ->data-item / value->data
-;; 在值树边界做一次显式转换。
-
-(defn- dissoc-in
-  "删掉 path 处的值，兼容 map 与 vector 父容器。
-   `dissoc` 对 vector 会抛 ClassCastException；`update-in` 在空 path 上
-   会写入一个 nil key，两者都要避开。vector 分支只用于尾部连续删除，
-   由 op 排序保证按 index 降序应用。"
-  [data path]
-  (let [pp     (butlast path)
-        k      (last path)
-        parent (if (seq pp) (get-in data pp) data)]
-    (if (vector? parent)
-      (let [v (into (subvec parent 0 k) (subvec parent (inc k)))]
-        (if (seq pp) (assoc-in data pp v) v))
-      (if (seq pp)
-        (update-in data pp dissoc k)
-        (dissoc data k)))))
+;; op 的 old/new 顶层是 DataItem，容器项用 MAP / VECTOR 标注「非叶子」，其
+;; 内部子项是合法值（DataItem 叶子或裸 java.util.Map / java.util.List 容器），
+;; 由 ->data-item / value->data 在值树边界做一次显式转换。应用语义（按
+;; .getKind 分派、根路径整体替换、DIFF 不做字节往返、typeKey 只作落盘标识）
+;; 归 Java 结构应用器，本 ns 不再重复实现。
 
 ;; ══════════════════════════════════════════
 ;; 内部辅助
@@ -125,7 +116,8 @@
 ;; DataItem 是跨桥的封闭 Java 值形态；Clojure 内存树是它的展开形态。
 ;; 两个方向只在「产出 op」与「应用 op」发生，diff 递归内部不走这两层。
 ;; 合法值 = DataItem 叶子 + 裸 java.util.Map / java.util.List 容器（非叶子项）。
-;; 容器子项仍是合法值，递归；绝不把每个子项强行包成 DataItem。
+;; 容器子项仍是合法值，递归；绝不把每个子项强行包成 DataItem。Clojure 容器
+;; 已实现这两个接口，因此 ->value 的回来方向只换叶子、不换容器实现。
 (declare value->data)
 
 (defn- java-map->clj [^java.util.Map m]
@@ -133,18 +125,15 @@
                   [(.getKey e) (value->data (.getValue e))])
                 (seq (.entrySet m)))))
 
-(defn- ->value [data-types v]
+(defn- ->value
+  "Clojure 内存树 → 合法值树。容器分支不做实现转换：PersistentMap /
+   PersistentVector 本就实现 java.util.Map / java.util.List，直接用持久化
+   assoc / mapv 原地重建，只把裸叶子包成 DataItem；容器自身仍是裸容器糖，
+   不再拷成 LinkedHashMap / ArrayList 多做一层对象构造。"
+  [data-types v]
   (cond
-    (map? v)
-    (let [m (java.util.LinkedHashMap.)]
-      (doseq [[k x] v]
-        (.put ^java.util.Map m k (->value data-types x)))
-      m)
-    (vector? v)
-    (let [l (java.util.ArrayList.)]
-      (doseq [x v]
-        (.add ^java.util.List l (->value data-types x)))
-      l)
+    (map? v)    (reduce-kv (fn [m k x] (assoc m k (->value data-types x))) v v)
+    (vector? v) (mapv #(->value data-types %) v)
     (scalar? v) (DataItem/scalar v)
     (or (Databases/isProxy v) (some? (data-type-for data-types v)))
                  (DataItem/instance v)
@@ -153,12 +142,14 @@
 
 ;; 顶层（Oplog 的 oldItem / newItem、checkpoint root、seed）签名固定为 DataItem：
 ;; 容器用 DataKind.MAP / VECTOR 标注「非叶子项」，内部子项由 ->value 递归。
+;; ->value 交回的是 Clojure 持久化容器，instance? java.util.Map / List 判据
+;; 因接口实现自然成立，无需再转成 Java 容器。
 (defn- ->data-item [data-types v]
   (let [x (->value data-types v)]
     (cond
-      (instance? java.util.Map x)  (DataItem/map x)
-      (instance? java.util.List x) (DataItem/vector x)
-      :else                        x)))
+      (instance? java.util.Map x) (DataItem/map x)
+      (instance? List x) (DataItem/vector x)
+      :else x)))
 
 (defn- value->data [v]
   (cond
@@ -172,8 +163,8 @@
         DataKind/MAP        (java-map->clj d)
         DataKind/VECTOR     (mapv value->data d)
         (throw (ex-info "Unknown DataKind" {:kind (.getKind it)}))))
-    (instance? java.util.Map v)  (java-map->clj v)
-    (instance? java.util.List v) (mapv value->data v)
+    (instance? java.util.Map v) (java-map->clj v)
+    (instance? List v) (mapv value->data v)
     :else (throw (ex-info "Invalid value"
                           {:value v :value-class (some-> v class)}))))
 
@@ -256,163 +247,29 @@
                           (->data-item data-types new))])))))
 
 ;; ══════════════════════════════════════════
-;; Ops 应用顺序
-;; ══════════════════════════════════════════
-
-;; forward 的全序：浅层先（否则浅层 Insert 会覆盖深层已建内容）→
-;; :remove 先于 :replace/:diff 先于 :insert → :remove 按 index 降序、
-;; :insert 按 index 升序（diff-at 对同层按生成顺序产出 index 升序）。
-;; backward 必须是 forward 的严格逆序，才能保证互逆变换。
-(defn- cmp-key [x y]
-  (if (and (number? x) (number? y))
-    (compare x y)
-    (compare (pr-str x) (pr-str y))))   ; 混合类型 key 不抛 ClassCastException
-
-(defn- cmp-path [p q]
-  (loop [a (seq p) b (seq q)]
-    (cond
-      (and (nil? a) (nil? b)) 0
-      (nil? a)               -1
-      (nil? b)                1
-      :else (let [c (cmp-key (first a) (first b))]
-              (if (zero? c) (recur (next a) (next b)) c)))))
-
-(defn- op-category [^Oplog op]
-  (case (.getValue (.getKind op))
-    1 0                                          ; DELETE = :remove
-    0 2                                          ; INSERT = :insert
-    1))                                          ; REPLACE / DIFF
-
-(defn- op-compare [a b]
-  (let [pa (.getPath ^Oplog a) pb (.getPath ^Oplog b)
-        ca (op-category a) cb (op-category b)
-        d  (compare (count pa) (count pb))]       ; 深度升序
-    (if (not (zero? d))
-      d
-      (let [c (compare ca cb)]
-        (if (not (zero? c))
-          c
-          (let [p (cmp-path pa pb)]
-            (if (= ca 0) (- p) p)))))))           ; :remove 组反转 index 序
-
-(defn- sort-ops-forward [ops] (sort op-compare ops))
-
-;; 落盘/读盘时按 typeKey 找回处理器由 Java 侧 DataTypeRegistry.getType(Keyword)
-;; 负责；引擎的内存执行链不需要注册表。
-
-(defn- op-apply
-  "单条 op 的正向/反向应用，按 Oplog.Kind 分派。op 是 Java Oplog 实例；
-   DIFF 直接持有 DataDiff 对象，应用时 .apply / .undo，不做字节往返。
-   typeKey 只为落盘序列化标识服务，内存执行不读取它。
-
-   path 为空表示整棵树的根替换：diff-at 的叶子分支在顶层命中时会产出
-   REPLACE / DIFF 且 path = []。Clojure 的 assoc-in / update-in 对空 path
-   会以 nil 为 key 写一层 map（在标量根上直接 ClassCastException），
-   dissoc-in 亦无定义，故根路径必须显式分派，不能委托给 *-in 家族。"
-  [data op forward?]
-  (let [p       (.getPath ^Oplog op)
-        root?   (empty? p)
-        set-at  (fn [v] (if root? v (assoc-in data p v)))
-        del-at  (fn []
-                  (if root?
-                    (throw (ex-info "根路径不允许 DELETE / 反向 INSERT"
-                                    {:op op}))
-                    (dissoc-in data p)))
-        upd-at  (fn [f] (if root? (f data) (update-in data p f)))]
-    (case (.getValue (.getKind ^Oplog op))
-      0 (if forward?                                    ; INSERT
-          (set-at (value->data (.getNewItem ^Oplog op)))
-          (del-at))
-      1 (if forward?                                    ; DELETE
-          (del-at)
-          (set-at (value->data (.getOldItem ^Oplog op))))
-      2 (set-at                                         ; REPLACE
-          (value->data (if forward?
-                         (.getNewItem ^Oplog op)
-                         (.getOldItem ^Oplog op))))
-      3 (let [^DataDiff dd (.getDiff ^Oplog op)]         ; DIFF
-          (upd-at #(if forward?
-                     (.apply dd (Databases/realize %))
-                     (.undo dd (Databases/realize %))))))))
-
-(defn- apply-ops-forward [data ops]
-  (reduce (fn [d op] (op-apply d op true))
-          data (sort-ops-forward ops)))
-
-(defn- apply-ops-backward [data ops]
-  (reduce (fn [d op] (op-apply d op false))
-          data
-          (reverse (sort-ops-forward ops))))
-
-;; ══════════════════════════════════════════
-;; krro-core 门面注入：Clojure 逻辑退化为 IDiff 实现
+;; krro-core 门面注入：Clojure 只计算 diff，应用器归 Java
 ;; ══════════════════════════════════════════
 
 ;; Databases 是 krro-core 的唯一门面，用 RT.var 保留出本 ns 的 db-diff-spec。
-;; Clojure 侧在此绑定 Databases$DatabaseDiffSpec；Java / Kotlin 侧只经
-;; Databases/createDatabaseDiff / createDataItemDiff 取得 IDiff<DataItem> 实现，
-;; 不认识 Clojure record、协议或具体类。三个 defrecord 因此不再是跨桥入口：
-;; 数据库根只是 DataItem，状态迁移统一走 DatabaseDiff / DataItemDiff 的 apply。
-;; 权威链（idx / parentIdx）、当前 tip、checkpoint 与 transforms 归 DBManager，
-;; Clojure 侧只负责「如何计算 diff」与「如何单步应用 ops」。
-
-(defn- wrap-value
-  "把 apply 后的 Clojure 树包装回合法值树。来源树与 ops 都出自引擎，
-   故非标量一律是合法叶子（IProxy 或已注册实例），无需类型集再判定。
-   容器仍是裸 java.util.Map / List 的糖，不额外构造 DataItem。"
-  [v]
-  (cond
-    (map? v)
-    (let [m (java.util.LinkedHashMap.)]
-      (doseq [[k x] v] (.put ^java.util.Map m k (wrap-value x)))
-      m)
-    (vector? v)
-    (let [l (java.util.ArrayList.)]
-      (doseq [x v] (.add ^java.util.List l (wrap-value x)))
-      l)
-    (scalar? v) (DataItem/scalar v)
-    :else       (DataItem/instance v)))
-
-(defn- wrap-item
-  "顶层签名固定为 DataItem：容器项由 MAP / VECTOR 标注「非叶子项」。"
-  [v]
-  (let [x (wrap-value v)]
-    (cond
-      (instance? java.util.Map x)  (DataItem/map x)
-      (instance? java.util.List x) (DataItem/vector x)
-      :else                        x)))
-
-(defn- apply-ops-to-item
-  [ops forward? item]
-  (wrap-item
-    ((if forward? apply-ops-forward apply-ops-backward)
-      (value->data item) ops)))
-
-(defn- database-diff [ops]
-  (reify DatabaseDiff
-    (apply [_ item] (apply-ops-to-item ops true item))))
-
-(defn- data-item-diff [ops]
-  (reify DataItemDiff
-    (apply [_ item] (apply-ops-to-item ops true item))))
-
-(defn- diff-items [types items]
-  (let [[old new] (seq items)]
-    (diff-at types []
-             (value->data old)
-             (value->data new))))
+;; Clojure 侧在此绑定 Databases$DatabaseDiffSpec 的唯一方法 diff(old, next)：
+;; 用 diff-at 求出封闭 ops 后，直接交给 Databases/wrapDataItemDiff 包装成 DataItemDiff。
+;; 结构应用（排序、正/反向、根路径分派、值树包装）只有一份实现，在
+;; top.kzre.krro.core.data.DataItemDiffImpl，本 ns 不再 reify 两个 diff 对象、
+;; 不再做容器类型转换——PersistentMap / PersistentVector 本身已实现
+;; java.util.Map / java.util.List，Oplog 的 path 向量亦可直接作为
+;; List<Oplog> 的参数，无需任何中间转换。
+;;
+;; 三个 defrecord 早已不是跨桥入口：数据库根只是 DataItem，状态迁移统一走
+;; apply / inverse；Checkpoint / Commit / origin 的权威链与 HEAD 归 DBManager。
 
 (def db-diff-spec
   "Databases 门面经 RT.var(\"top.kzre.krro.core.data\", \"db-diff-spec\") 取用。
-   由本命名空间加载时绑定；装配层也可用 Databases/setDatabaseDiffSpec 换实现。"
+   由本命名空间加载时绑定；装配层也可用 Databases/setDatabaseDiffSpec 换实现。
+   SPI 只有 diff(old, next) 一个方法：Clojure 负责计算结构差分，返回 core 的
+   Java 结构应用器（同时满足 DataItemDiff 与 DatabaseDiff 契约标记），不再
+   作为裸 List<Oplog> 跨桥暴露。"
   (reify Databases$DatabaseDiffSpec
-    (createDatabaseDiff [_ types items]
-      (database-diff (diff-items types items)))
-    (createDataItemDiff [_ types items]
-      (data-item-diff (diff-items types items)))
-    ;; Session 内求 diff 的供能点：old → next 的封闭 ops 列表。
-    (diff [_ types items] (diff-items types items))
-    ;; DBSession 单步重建 / 提交推进的供能点：ops 排序由 apply-ops-* 负责，
-    ;; base 不被修改，结果重新包装成顶层 DataItem。
-    (applyOps [_ types ops forward? base]
-      (apply-ops-to-item ops forward? base))))
+    (diff [_ types old next]
+      (let [^List ops
+            (diff-at types [] (value->data old) (value->data next))]
+        (Databases/wrapDataItemDiff types ops)))))

@@ -2,8 +2,10 @@
   "top.kzre.krro.core.data 的 diff 求值内核测试。
 
    Clojure 侧已退化为 IDiff 实现者：不再有 Database / DiffEntry / DBHistory
-   record，也不持有内存态。本套件只测 diff 求值、ops 应用与值树转换。
-   Session / DBManager 的测试见 dbsession-test。
+   record，也不持有内存态。本套件只测 diff 求值、值树转换与 RT 注入 SPI；
+   ops 的结构应用由 core 的 Java 应用器 DataItemDiffImpl 唯一承担，这里经
+   Databases/wrapDataItemDiff 间接验证其正反向互逆。Session / DBManager 的测试见
+   dbsession-test。
 
    运行前需先编译同包 Java 接口并把编译产物放进 classpath：
      javac -d classes $(find java -name '*.java')
@@ -37,16 +39,20 @@
    [{:a [1 2]} {:a [2 1]}]
    [{:a 1} {:a 1 :b [1 {:c 2}]}]])
 
-(def ^:private empty-dts (DataTypeRegistry. []))
+(def ^:private ^DataTypeRegistry empty-dts (DataTypeRegistry. []))
 
-;; 私有求值内核通过 var 间接调用
-(def ^:private diff-at            (ns-resolve 'top.kzre.krro.core.data 'diff-at))
-(def ^:private apply-ops-forward  (ns-resolve 'top.kzre.krro.core.data 'apply-ops-forward))
-(def ^:private apply-ops-backward (ns-resolve 'top.kzre.krro.core.data 'apply-ops-backward))
-(def ^:private ->data-item        (ns-resolve 'top.kzre.krro.core.data '->data-item))
+;; 私有求值内核通过 var 间接调用；ops 应用不再有 Clojure 版本，
+;; 统一经 Databases/wrapDataItemDiff 取得 Java 结构应用器验证正反向互逆。
+(def ^:private diff-at     (ns-resolve 'top.kzre.krro.core.data 'diff-at))
+(def ^:private ->data-item (ns-resolve 'top.kzre.krro.core.data '->data-item))
 (def ^:private value->data (ns-resolve 'top.kzre.krro.core.data 'value->data))
 
+(defn- item [v] (->data-item empty-dts v))
 (defn- ops-for [old new] (diff-at empty-dts [] old new))
+(defn- apply-ops-forward [old ^java.util.List ops]
+  (value->data (.apply (Databases/wrapDataItemDiff empty-dts ops) (item old))))
+(defn- apply-ops-backward [new ^java.util.List ops]
+  (value->data (.apply (.inverse (Databases/wrapDataItemDiff empty-dts ops)) (item new))))
 
 ;; ══════════════════════════════════════════
 ;; diff 与 ops 的互逆
@@ -101,11 +107,8 @@
       (is (instance? DataItem (.get ^java.util.List v 0))))))
 
 ;; ══════════════════════════════════════════
-;; RT 注入的 SPI：两个 Diff 接口 + Session 供能点
+;; RT 注入的 SPI：门面类型区分 + Java 结构应用器
 ;; ══════════════════════════════════════════
-
-(defn- item [v] (->data-item empty-dts v))
-(defn- items [& vs] (java.util.ArrayList. (map item vs)))
 
 (deftest rt-var-binds-spec
   (is (instance? Databases$DatabaseDiffSpec
@@ -114,29 +117,42 @@
                   (deref (clojure.lang.RT/var "top.kzre.krro.core.data" "db-diff-spec")))))
 
 (deftest database-diff-moves-root
-  (let [dd (Databases/createDatabaseDiff empty-dts (items root u1))]
+  (let [dd (Databases/createDatabaseDiff empty-dts (item root) (item u1))]
     (is (instance? DatabaseDiff dd))
     (is (instance? DataItemDiff dd))
     (is (= u1 (value->data (.apply dd (item root)))))))
 
 (deftest data-item-diff-moves-item
-  (let [di (Databases/createDataItemDiff empty-dts (items root u1))]
+  (let [di (Databases/createDataItemDiff empty-dts (item root) (item u1))]
     (is (instance? DataItemDiff di))
     (is (= u1 (value->data (.apply di (item root)))))))
 
-(deftest spi-diff-returns-closed-ops
-  (let [ops (.diff ^Databases$DatabaseDiffSpec d/db-diff-spec
-                   empty-dts (items root u1))]
-    (is (every? #(instance? Oplog %) ops))
-    (is (= u1 (apply-ops-forward root ops)))))
+(deftest spi-is-one-binary-method-returning-an-interface
+  (let [ms (.getDeclaredMethods Databases$DatabaseDiffSpec)]
+    (is (= 1 (count ms)) "SPI 只剩 diff(old, next) 一个方法")
+    (is (= "diff" (.getName (first ms))))
+    (is (= DataItemDiff (.getReturnType (first ms))))
+    (is (= [DataTypeRegistry DataItem DataItem]
+           (vec (.getParameterTypes (first ms))))))
+  (let [dd (.diff ^Databases$DatabaseDiffSpec d/db-diff-spec
+                  empty-dts (item root) (item u1))]
+    (is (instance? DatabaseDiff dd))
+    (is (instance? DataItemDiff dd))
+    (is (false? (.isEmpty dd)))
+    (is (= u1 (value->data (.apply dd (item root)))))
+    (testing "ops 只作履约面编码出口，仍为封闭 Oplog"
+      (is (every? #(instance? Oplog %) (.getOps dd)))
+      (is (= u1 (apply-ops-forward root (.getOps dd)))))))
 
-(deftest spi-applyops-does-not-modify-base
-  (let [ops  (ops-for root u1)
-        base (item root)
-        out  (.applyOps ^Databases$DatabaseDiffSpec d/db-diff-spec
-                        empty-dts ops true base)]
-    (is (= u1 (value->data out)))
-    (is (= root (value->data base)))))
+(deftest datadiff-inverse-does-not-modify-base
+  (let [dd   (.diff ^Databases$DatabaseDiffSpec d/db-diff-spec
+                    empty-dts (item root) (item u1))
+        base (item u1)
+        back (.inverse dd)]
+    (is (instance? DataItemDiff back))
+    (is (= root (value->data (.apply back base))))
+    (is (= u1 (value->data base)))
+    (is (= u1 (value->data (.apply (.inverse back) (item root)))))))
 
 ;; 方便直接跑单个命名空间：
 ;; (clojure.test/run-tests 'top.kzre.krro.core.data-test)

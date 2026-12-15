@@ -7,7 +7,7 @@ package top.kzre.krro.core.data;
  *
  * <p>它不是变换 spec：只承载审计身份字段，不表达操作形态、不参与任何重建或
  * 一致性判定，因此与「一种形态一个方法、不用 spec 参数」的整理约定不冲突。
- * DBManager 收到本参数后按 {@link DBLog} V1 规格生成对应 {@link DBLog.Kind}
+ * DBManager 收到本参数后按布局版本的编码标准生成对应 {@link DBLog.Kind} 审计值
  * 的审计记录，编进同一条 AOF 物理记录（共享整条 CRC），并在操作成功时由
  * 结果类的 {@code getLog()} 返回该 {@link DBLog}。
  *
