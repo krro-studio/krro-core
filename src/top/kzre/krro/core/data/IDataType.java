@@ -52,4 +52,6 @@ public interface IDataType<T> {
      * 且 {@code diff.undo(next)} 等于 {@code old}。
      */
     DataDiff<T> diff(T old, T next);
+
+
 }

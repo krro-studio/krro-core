@@ -64,6 +64,11 @@ public final class DataItem {
         return kind;
     }
 
+    @Override
+    public String toString() {
+        return "DataItem#kind=" + kind + ", data=" + data;
+    }
+
     /**
      * data 是否是合法的标量值
      */
@@ -83,7 +88,7 @@ public final class DataItem {
     /**
      * 把data 包装为 DataItem。
      */
-    public static DataItem wrap(Object data) {
+    public static DataItem wrap(DataTypeRegistry registry, Object data) {
         if (data instanceof DataItem) {
             return (DataItem) data;
         }else if (data instanceof Map && data instanceof IPersistentMap){
@@ -93,8 +98,10 @@ public final class DataItem {
             return DataItem.vector(data);
         }else if (isValidScalar(data)) {
             return DataItem.scalar(data);
+        }else if (registry.typeFor(data) != null) {
+                return DataItem.instance(data);
         }else {
-            throw new IllegalArgumentException("Invalid value in data type: " + data.getClass().getName());
+            throw new IllegalArgumentException("Invalid data item type: " + data.getClass());
         }
     }
 }

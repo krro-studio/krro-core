@@ -16,9 +16,23 @@ public final class DataDiff<T> {
     private final IDiff<T> applyDiff;
     private final IDiff<T> undoDiff;
 
-    public DataDiff(IDiff<T> applyDiff, IDiff<T> undoDiff) {
-        this.applyDiff = Objects.requireNonNull(applyDiff, "applyDiff");
-        this.undoDiff = Objects.requireNonNull(undoDiff, "undoDiff");
+    private DataDiff(IDiff<T> applyDiff, IDiff<T> undoDiff) {
+        this.applyDiff = applyDiff;
+        this.undoDiff = undoDiff;
+    }
+
+    public static <V> DataDiff<V> create(IDiff<V> applyDiff, IDiff<V> undoDiff) {
+        return new DataDiff<>(
+                Objects.requireNonNull(applyDiff, "applyDiff"),
+                Objects.requireNonNull(undoDiff, "undoDiff"));
+    }
+
+    public static <T> DataDiff<T> empty() {
+        return new DataDiff<>(null, null);
+    }
+
+    public boolean isEmpty(){
+        return applyDiff == null && undoDiff == null;
     }
 
     public IDiff<T> applyDiff() {

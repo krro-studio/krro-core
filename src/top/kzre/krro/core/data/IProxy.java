@@ -15,4 +15,11 @@ package top.kzre.krro.core.data;
  */
 public interface IProxy<T> {
     T materialize();
+
+    /**
+     * 虚拟代理必须携带观测点,构造时候，由 DBManager 填充。
+     */
+    default DBSnapshotPointer pointer() {
+        return null;
+    }
 }

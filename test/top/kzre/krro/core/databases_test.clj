@@ -20,7 +20,7 @@
 (def ^:private old-tree {:a [1 2 3], :b {:x 1}})
 (def ^:private new-tree {:a [1 9], :b {:x 5, :y 2}})
 
-(defn- item [v] (DataItem/wrap v))
+(defn- item [v] (DataItem/wrap types v))
 (defn- clj [v] (if (instance? DataItem v) (.getData ^DataItem v) v))
 (defn- items [& vs] (vec (map item vs)))
 

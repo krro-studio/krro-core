@@ -20,7 +20,7 @@
 ;; ══════════════════════════════════════════
 
 (def ^:private types (DataTypeRegistry. []))
-(defn- item [v] (DataItem/wrap v))
+(defn- item [v] (DataItem/wrap types v))
 (defn- unwrapped [v] (if (instance? DataItem v) (.getData ^DataItem v) v))
 (defn- leaf [v] (if (instance? DataItem v) (.getData ^DataItem v) v))
 (defn- wrap [ops] (Databases/wrapDataItemDiff types ops))
@@ -89,8 +89,7 @@
 
 (deftest untouched-subtrees-share-references-and-are-never-rewrapped
   (let [iv        (Object.)
-        il        (DataItem/instance iv)
-        untouched [1 il]
+        untouched [1 iv]           ; 类型化实例叶子是裸的，不套 DataItem
         root      {"untouched" untouched "changed" 0}
         base      (item root)
         ops       [(Oplog/replace ["changed"] (item 0) (item 9))]
@@ -98,26 +97,25 @@
     (is (not (identical? root nxt)) "路径上的容器逐层复制，不改写入参")
     (is (identical? untouched (get nxt "untouched"))
         "未参与 diff 的子树引用原样共享，不被重建")
-    (is (identical? il (get (get nxt "untouched") 1))
-        "INSTANCE 叶子保持原有 DataItem，不拆也不重新包装")
+    (is (identical? iv (get (get nxt "untouched") 1))
+        "裸实例叶子原样共享，既不拆也不重新包装")
     (is (not (instance? DataItem (get nxt "changed"))) "命中那层是裸标量糖")
     (is (= 9 (get nxt "changed")))))
 
-(deftest diff-op-wraps-only-the-hit-leaf-as-instance
+(deftest diff-op-leaves-bare-instance-at-the-hit-leaf
   (let [iv   (Object.)
         rv   (Object.)
-        base (item {"leaf" (DataItem/instance iv) "other" 1})
-        dd   (DataDiff. (reify IDiff (apply [_ _] rv))
-                        (reify IDiff (apply [_ _] iv)))
+        base (item {"leaf" iv "other" 1})
+        dd   (DataDiff/create (reify IDiff (apply [_ _] rv))
+                       (reify IDiff (apply [_ _] iv)))
         ops  [(Oplog/diff ["leaf"] :any dd)]
         nxt  (unwrapped (.apply (wrap ops) base))
         hit  (get nxt "leaf")]
-    (is (instance? DataItem hit) "非标量结果只在 DIFF 命中的这层包回 INSTANCE")
-    (is (= DataKind/INSTANCE (.getKind ^DataItem hit)))
-    (is (identical? rv (.getData ^DataItem hit)))
+    (is (identical? rv hit) "DIFF 结果裸放回值树；INSTANCE 段包装归 Kotlin 写盘")
+    (is (not (instance? DataItem hit)))
     (is (= 1 (get nxt "other")) "未参与的兄弟子项原样不动")
     (let [org (unwrapped (.apply (.inverse (wrap ops)) (item nxt)))]
-      (is (identical? iv (.getData ^DataItem (get org "leaf")))))))
+      (is (identical? iv (get org "leaf"))))))
 
 (deftest deep-first-ordering-is-structural-not-input-order
   (testing "浅层 INSERT 先于深层 INSERT，否则浅层会覆盖已建内容"

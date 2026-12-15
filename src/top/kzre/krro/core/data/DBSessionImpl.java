@@ -94,7 +94,7 @@ final class DBSessionImpl implements DBSession {
     private DataDiff<DataItem> asDiff(DataItemDiff d, boolean forwardIsApply) {
         DataItemDiff fwd = forwardIsApply ? d : d.inverse();
         DataItemDiff bwd = forwardIsApply ? d.inverse() : d;
-        return new DataDiff<>(fwd::apply, bwd::apply);
+        return DataDiff.create(fwd::apply, bwd::apply);
     }
 
     /**
@@ -237,7 +237,7 @@ final class DBSessionImpl implements DBSession {
             // （不做拓扑查询、不引入额外 IO）；关闭该开关才缓存。
             Map<DBSnapshotPointer, DataDiff<DataItem>> tr = new LinkedHashMap<>();
             if (!flyweight.isCacheLinearDiff()) {
-                tr.put(from, new DataDiff<>(seq::undo, seq::apply));
+                tr.put(from, DataDiff.create(seq::undo, seq::apply));
             }
             DBMemoryState next = cur.at(nc, target, bounded(cur, tr));
             if (!flyweight.compareAndSet(cur, next)) {
@@ -283,7 +283,7 @@ final class DBSessionImpl implements DBSession {
 
     /** 手里那份 diff 的反向视图：apply 回退、undo 前进。 */
     private DataDiff<DataItem> asUndoOf(DataDiff<DataItem> d) {
-        return new DataDiff<>(d::undo, d::apply);
+        return DataDiff.create(d::undo, d::apply);
     }
 
     /**

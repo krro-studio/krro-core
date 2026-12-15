@@ -12,8 +12,8 @@
        \"(require 'top.kzre.krro.core.data-test)(clojure.test/run-tests 'top.kzre.krro.core.data-test)\""
   (:require [clojure.test :refer :all]
             [top.kzre.krro.core.data])
-  (:import [top.kzre.krro.core.data DataDiff DataItem DataItemDiff DatabaseDiff DataKind
-            DataTypeRegistry Databases Databases$DatabaseDiffSpec IDataType IProxy
+  (:import [top.kzre.krro.core.data DataDiff DataItem DataItemDiff DatabaseDiff
+            DataTypeRegistry Databases Databases$DatabaseDiffSpec IDiff IDataType IProxy
             Oplog Oplog$Kind]))
 
 ;; ══════════════════════════════════════════
@@ -44,7 +44,7 @@
 ;; core ns 不再为它留公开 var，测试自带本地等价辅助。
 (defn- value->data [v] (if (instance? DataItem v) (.getData ^DataItem v) v))
 
-(defn- item [v] (DataItem/wrap v))
+(defn- item [v] (DataItem/wrap empty-dts v))
 ;; 经门面让 Clojure 内核产出 ops，不反射内核私有 diff-at。
 (defn- ops-for [old new]
   (.getOps (Databases/createDataItemDiff empty-dts (item old) (item new))))
@@ -122,28 +122,23 @@
       (is (= {:b 2} (.get ^java.util.List v 1))))))
 
 (deftest value->data-only-unwraps-the-top-level-shell
-  (testing "包装只在顶层：内部 DataItem INSTANCE 叶子是值形态，不能递归剥掉"
+  (testing "包装只在顶层：载荷子项全是裸值，拆壳不递归、不重建、不剥叶子"
     (let [proxy (reify IProxy (materialize [_] "x"))
-          ;; INSTANCE 叶子由调用方自己包装，core 不做保护性重建
-          it    (item {:a [1 {:blob (DataItem/instance proxy)}]})
+          ;; 实例叶子裸放；INSTANCE 段由 Kotlin 写盘包装、读盘解包
+          tree  {:a [1 {:blob proxy}]}
+          it    (item tree)
           back  (value->data it)]
       (is (map? back) "载荷本身就是 Clojure 持久化容器，assoc-in 可用")
       (is (= 1 (get-in back [:a 0])))
-      (let [leaf (get-in back [:a 1 :blob])]
-        (is (instance? DataItem leaf) "INSTANCE 叶子必须原样保留")
-        (is (= DataKind/INSTANCE (.getKind ^DataItem leaf)))
-        (is (identical? proxy (.getData ^DataItem leaf))))
-      (is (identical? (get-in back [:a 1 :blob])
-                      (get-in (value->data back) [:a 1 :blob]))
-          "再走一次边界也不剥叶子")
+      (is (identical? proxy (get-in back [:a 1 :blob]))
+          "裸 IProxy 叶子原样保留，拆壳不碰子项")
+      (is (not (instance? DataItem (get-in back [:a 1 :blob]))))
       (is (identical? back (value->data back)) "展开态幂等，零构造"))))
 
-(deftest only-instance-leaves-and-path-root-are-wrapped
-  (testing "标量糖 + 容器糖：类型化实例叶子由调用方自己包，path 根由 core 包"
+(deftest only-path-root-is-wrapped
+  (testing "标量糖 + 容器糖 + 裸实例叶子：唯一包装是 path 根"
     (let [proxy (reify IProxy (materialize [_] "x"))
-          leaf  (DataItem/instance proxy)
-          it    (item {:a [1 nil :k "s"]
-                                        :blob leaf})
+          it    (item {:a [1 nil :k "s"] :blob proxy})
           m     (.getData ^DataItem it)]
       (is (instance? DataItem it))
       (is (identical? m (.getData ^DataItem it)) "顶层包装零重建、零拷贝")
@@ -151,18 +146,16 @@
         (doseq [x l]
           (is (not (instance? DataItem x)) (str "裸标量子项不包装: " (pr-str x))))
         (is (= [1 nil :k "s"] (vec l))))
-      (let [b (.get ^java.util.Map m :blob)]
-        (is (identical? leaf b) "调用方包装的 INSTANCE 叶子原样保留")
-        (is (= DataKind/INSTANCE (.getKind ^DataItem b)))
-        (is (identical? proxy (.getData ^DataItem b)))))))
+      (is (identical? proxy (.get ^java.util.Map m :blob))
+          "实例叶子裸放，Kotlin 写盘时包装成 INSTANCE 段、读盘解包"))))
 
 (deftest illegal-top-level-value-is-rejected-not-repaired
   (testing "顶层不是标量 / Clojure 容器 / DataItem 时直接抛，不替用户修补"
     (let [proxy (reify IProxy (materialize [_] "x"))]
       (is (thrown-with-msg? IllegalArgumentException
-                            #"Invalid value in data type"
+                            #"Invalid data item type"
                             (item proxy))
-          "裸 IProxy 不自动补成 INSTANCE，让用户自己包")
+          "裸 IProxy 未命中注册集，直接抛，让用户自己包")
       (let [wrapped (item {:a [1 proxy]})]
         (is (instance? DataItem wrapped)
             "顶层是合法 Clojure 容器就直接包装，不递归检查子项")
@@ -239,6 +232,85 @@
     (is (= root (value->data (.apply back base))))
     (is (= u1 (value->data base)))
     (is (= u1 (value->data (.apply (.inverse back) (item root)))))))
+
+;; ══════════════════════════════════════════
+;; IDataType.diff 的显式无变化
+;; ══════════════════════════════════════════
+
+(deftype Box [v])
+
+(defn- box-type
+  "测试用 IDataType：diff 结果由参数给定，用来观察求值内核对 empty 的处理。"
+  [result]
+  (reify IDataType
+    (typeKey [_] :test/box)
+    (typeClass [_] Box)
+    (writeInstance [_ _ _] nil)
+    (readInstance [_ _] nil)
+    (writeDiff [_ _ _] nil)
+    (readDiff [_ _] result)
+    (diff [_ _ _] result)))
+
+(defn- box-ops [result]
+  (let [ts (DataTypeRegistry. [(box-type result)])]
+    (.getOps (Databases/createDataItemDiff
+               ts
+               (item {"leaf" (Box. 1)})
+               (item {"leaf" (Box. 2)})))))
+
+(deftest empty-datatype-diff-produces-no-oplog
+  (testing "IDataType.diff 返回 DataDiff.empty() 时零条 op，不占 Oplog、不写盘"
+    (is (empty? (box-ops (DataDiff/empty))))
+    (let [e (DataDiff/empty)]
+      (is (.isEmpty e))
+      (is (nil? (.applyDiff e))) (is (nil? (.undoDiff e)))))
+  (testing "empty 是无变化的显式值：不进 Oplog、不进序列，故不调用 apply/undo"
+    ;; 两个载荷都缺席是约定，不是待执行的变换；调用方凭 isEmpty 走零条 op，
+    ;; 不需要也不该对 empty 调 apply/undo 去"验证恒等"。
+    (let [ops (box-ops (DataDiff/empty))]
+      (is (empty? ops))
+      (is (not-any? #(= Oplog$Kind/DIFF (.getKind ^Oplog %)) ops)))))
+
+(deftest non-empty-datatype-diff-produces-one-diff-op
+  (testing "非空 DataDiff 才包成一条 DIFF op，无变化只以零条 op 表达"
+    (let [dd  (DataDiff/create (reify IDiff (apply [_ _] (Box. 2)))
+                               (reify IDiff (apply [_ _] (Box. 1))))
+          ops (box-ops dd)]
+      (is (not (.isEmpty dd)))
+      (is (= 1 (count ops)))
+      (is (= Oplog$Kind/DIFF (.getKind ^Oplog (first ops))))
+      (is (identical? dd (.getDiff ^Oplog (first ops))))
+      (is (empty? (box-ops (DataDiff/empty)))
+          "同一份内核对空 diff 给零条 op，而不是一条空 DIFF op"))))
+
+;; ══════════════════════════════════════════
+;; 顶层包装：实例须命中注册集，容器须 Clojure 持久化形态
+;; ══════════════════════════════════════════
+
+(deftest wrap-requires-registered-instance-and-clojure-containers
+  (testing "裸类型化实例命中 registry.typeFor 才包成 INSTANCE"
+    (let [b      (Box. 7)
+          reg    (DataTypeRegistry. [(box-type (DataDiff/empty))])
+          wr     (DataItem/wrap reg b)]
+      (is (instance? DataItem wr))
+      (is (identical? b (.getData ^DataItem wr)))
+      (is (thrown-with-msg? IllegalArgumentException
+                            #"Invalid data item type"
+                            (DataItem/wrap empty-dts b))
+          "未注册的类型化实例不得悄悄包成 INSTANCE")))
+  (testing "容器判据要求 IPersistentMap / IPersistentVector，不接受 seq / Java 集合"
+    (is (instance? DataItem (DataItem/wrap empty-dts {:a 1})))
+    (is (instance? DataItem (DataItem/wrap empty-dts [1 2])))
+    (doseq [bad [(seq [1 2]) (java.util.HashMap.) (java.util.ArrayList.)]]
+      (is (thrown-with-msg? IllegalArgumentException
+                            #"Invalid data item type"
+                            (DataItem/wrap empty-dts bad))
+          (str "非 Clojure 持久化容器必须拒绝: " (pr-str bad)))))
+  (testing "DataItem / 裸标量仍按顶层形态原样分派"
+    (let [it (item 9)]
+      (is (identical? it (DataItem/wrap empty-dts it)))
+      (is (= 9 (.getData ^DataItem (DataItem/wrap empty-dts 9))))
+      (is (nil? (.getData ^DataItem (DataItem/wrap empty-dts nil)))))))
 
 ;; 方便直接跑单个命名空间：
 ;; (clojure.test/run-tests 'top.kzre.krro.core.data-test)

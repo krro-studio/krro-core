@@ -20,25 +20,32 @@
 
    ## 值树形态
 
-   合法值 = 裸 EDN 标量糖 + Clojure 持久化容器 + `DataItem` 的 INSTANCE
-   叶子（类型化实例 / IProxy，**由实现方自己包装**）。顶层（Oplog 的
-   old/new item、checkpoint root、seed）签名固定为 `DataItem`，用
-   `DataKind` 四态标注形态——这是 path 根的不得不包装，
-   唯一一份在 `DataItem.wrap`（封闭值类）。**放弃的是无意义的递归包装**，
-   不是包装本身：
-   `diff-at` 只在产出 op 时把命中的那层包成载荷，其余子项连碰都不碰。
+   合法值 = 裸 EDN 标量糖 + Clojure 持久化容器 + **裸**类型化实例 / IProxy
+   叶子。值树里子项不出现 `DataItem`：实例叶子的包装与解包归 Kotlin 编解码
+   标准在写盘读盘遍历时零开销承担。顶层（Oplog 的 old/new item、
+   checkpoint root、seed）签名固定为 `DataItem`，用 `DataKind` 四态标注
+   形态——这是 path 根的不得不包装，唯一一份判据在 `DataItem.wrap`，
+   Clojure 侧不设代理，调用点直接递 `types`。
+   **放弃的是无意义的递归包装**，不是包装本身：`diff-at` 只在产出 op 时
+   把命中的那层包成载荷，其余子项连碰都不碰。
+   `IDataType.diff` 用 `DataDiff.empty()` 显式表达无变化时，内核产出零条
+   op——无变化不占 Oplog、不进落盘，也不触发提交。
 
    ## 不为违反约定擦屁股；检查与子项包装归 Kotlin 实现层
 
-   值树约定由调用方保证。`DataItem.wrap` 只做**顶层一层**的 O(1)
-   形态分派（判据全是 Java 类型，故实现在封闭值类），不递归、不重建、
-   不把裸注册实例 / IProxy 自动补成 INSTANCE；顶层不是标量 / Clojure 容器
-   / DataItem 时抛 `IllegalArgumentException`，调用方自己改成
-   `DataItem/instance`。既然调用方本来就能自己包装，任何保护性重建都只有
-   O(N) 遍历成本、没有实际安全性。
+   值树约定由调用方保证。`DataItem.wrap` 接 `DataTypeRegistry`，只做
+   **顶层一层**的 O(1) 形态分派：容器须是 `IPersistentMap` /
+   `IPersistentVector`（不接受 seq）、标量走封闭 tag 集、**类型化实例必须
+   命中 `registry.typeFor`** 才包成 `DataItem/instance`，其余抛
+   `IllegalArgumentException`；不递归、不重建。Clojure 内核不设代理层：
+   `diff-at` 六处 op 载荷与 `apply-ops` 出口**直接调 `DataItem.wrap`**
+   并递 `types`，为 Oplog 载荷与 path 根补这一层顶层标记，仅此一处、
+   仅一层。既然调用方本来就能自己包装，任何保护性重建都只有 O(N)
+   遍历成本、没有实际安全性。
 
-   子项的形态判定、INSTANCE 叶子包装、非法值校验**全部由 Kotlin 实现层
-   的编解码标准承担**：`DBValueCodecV1.writeValue` / `readValue` 写盘、读盘
+   子项的形态判定、INSTANCE 叶子包装与**解包**、非法值校验**全部由
+   Kotlin 实现层的编解码标准承担**：`DBValueCodecV1.writeValue` /
+   `readValue` 写盘、读盘
    本就必须遍历整棵树，顺手分派并校验是零额外开销；`writeTaggedScalar`
    是标量合法性的单点拒绝处。Clojure 求值内核既不重复这套检查，也不为
    未变子树（`identical?` 短路）补检查。
@@ -46,8 +53,8 @@
    ## 顶层拆壳
 
    拆壳只是 `(if (instance? DataItem v) (.getData ^DataItem v) v)` 这一行：
-   载荷本身就是 Clojure 值树，内部的 DataItem 只可能是 INSTANCE 叶子，
-   是值本身的形态标记、原样保留；对展开态幂等、零构造。它不配作为公开
+   载荷本身就是 Clojure 值树，子项全是裸值（标量糖 / 容器 / 实例 / IProxy），
+   不需要也不允许再拆；对展开态幂等、零构造。它不配作为公开
    API，调用方（reframe.impl 与 core 测试）各自内联，本 ns 不留 var。
 
    ## 对外 var
@@ -88,7 +95,9 @@
   "递归计算 old → next 的差异，返回封闭 Java 类型 Oplog 的向量。
 
    骨架：identical? 短路 → map&map 逐键 → vector&vector 逐 index →
-   叶子分支（同为注册实例则 DIFF，其余合法组合 REPLACE）。
+   叶子分支（同为注册实例则问 IDataType.diff，其余合法组合 REPLACE）。
+   IDataType.diff 返回 DataDiff.empty() 即显式无变化，这里直接给零条 op，
+   不产 Oplog/diff、不写盘；非空才包成一条 DIFF op。
    容器逐项枚举这一层是 O(N)，logN 性质在下钻层由 identical? 短路兑现；
    path 用 Clojure vector（实现 java.util.List，直接交 Oplog 构造器）。"
   [types path old next]
@@ -104,8 +113,8 @@
               hn (contains? next k)
               out (cond
                     (and ho hn) (into out (diff-at types p (get old k) (get next k)))
-                    hn          (conj out (Oplog/insert p (DataItem/wrap (get next k))))
-                    :else       (conj out (Oplog/delete p (DataItem/wrap (get old k)))))]
+                    hn          (conj out (Oplog/insert p (DataItem/wrap types (get next k))))
+                    :else       (conj out (Oplog/delete p (DataItem/wrap types (get old k)))))]
           (recur (rest ks) out))
         out))
 
@@ -118,8 +127,8 @@
               hn (< i (count next))
               out (cond
                     (and ho hn) (into out (diff-at types p (nth old i) (nth next i)))
-                    hn          (conj out (Oplog/insert p (DataItem/wrap (nth next i))))
-                    :else       (conj out (Oplog/delete p (DataItem/wrap (nth old i)))))]
+                    hn          (conj out (Oplog/insert p (DataItem/wrap types (nth next i))))
+                    :else       (conj out (Oplog/delete p (DataItem/wrap types (nth old i)))))]
           (recur (inc i) out))))
 
     :else
@@ -129,30 +138,18 @@
         []
         (let [odt (data-type-for types o), ndt (data-type-for types n)]
           (if (and odt ndt (identical? (class o) (class n)))
-            [(Oplog/diff path (.typeKey ^IDataType odt) (.diff ^IDataType odt o n))]
+            (let [^DataDiff dd (.diff ^IDataType odt o n)]
+              (if (.isEmpty dd)
+                []
+                [(Oplog/diff path (.typeKey ^IDataType odt) dd)]))
             ;; 合法性交给 Kotlin 编解码标准在写盘时校验；这里只包顶层载荷。
             [(Oplog/replace path
-                            (DataItem/wrap old)
-                            (DataItem/wrap next))]))))))
+                            (DataItem/wrap types old)
+                            (DataItem/wrap types next))]))))))
 
 ;; ══════════════════════════════════════════
 ;; 应用：Oplog 序列 → DataItem
 ;; ══════════════════════════════════════════
-
-(defn- wrap-leaf
-  "DIFF 结果是内核自己产出的类型化实例载荷，必须补 INSTANCE 标记才能放回
-   值树；这不是替用户修补数据，用户数据一律走 DataItem/wrap 的顶层分派。"
-  [v]
-  (if (or (instance? DataItem v) (DataItem/isValidScalar v))
-    v
-    (DataItem/instance v)))
-
-(defn- top-item
-  "顶层结果（path 根）必须是带形态标记的 DataItem；直接委托
-   `DataItem/wrap`，与产出 Oplog 载荷共用唯一一份 Java 形态分派，
-   不在 Clojure 侧再写一遍判据。"
-  [x]
-  (DataItem/wrap x))
 
 (defn- idx
   "vector 路径键是封闭整数标量；归一到 long。"
@@ -253,7 +250,8 @@
             ^DataDiff dd (or (.getDiff op)
                              (throw (ex-info "DIFF op 缺 DataDiff 载荷" {:op op})))
             result ((if fwd #(.apply dd %) #(.undo dd %)) (Databases/realize leaf))]
-        (set-at data p (wrap-leaf result))))))
+        ;; DIFF 结果裸放回值树；INSTANCE 段的包装由 Kotlin 写盘时承担
+        (set-at data p result)))))
 
 (defn- category [^Oplog op]
   (condp = (kind-of op)
@@ -287,9 +285,10 @@
           (let [r (cmp-path pa pb)]
             (if (zero? ca) (- r) r)))))))
 
-(defn- apply-ops [ops base fwd]
+(defn- apply-ops [types ops base fwd]
   (let [sorted (sort op-compare (vec ops))]
-    (top-item
+    ;; path 根直接走封闭值类的顶层包装，与 diff-at 的 op 载荷同一份判据
+    (DataItem/wrap types
       (reduce (fn [tree op] (apply-op tree op fwd))
               (root-value base)
               (if fwd sorted (reverse sorted))))))
@@ -301,7 +300,7 @@
 (defn- wrap-diff [types ops fwd]
   (let [ops (vec ops)]
     (reify DatabaseDiff
-      (apply [_ base] (apply-ops ops base fwd))
+      (apply [_ base] (apply-ops types ops base fwd))
       (getOps [_] ops)
       (isEmpty [_] (empty? ops))
       (inverse [_] (wrap-diff types ops (not fwd))))))

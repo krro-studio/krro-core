@@ -197,7 +197,7 @@ final class DBTestSupport {
             List<CommitRec> snapshot;
             synchronized (s) { snapshot = new ArrayList<>(s.commits); }
             for (CommitRec r : snapshot) {
-                steps.add(new DataDiff<>(
+                steps.add(DataDiff.create(
                         t -> JavaDiffSpec.applyOps(r.ops, true, t),
                         t -> JavaDiffSpec.applyOps(r.ops, false, t)));
                 for (Oplog op : r.ops) touched.add(op.getPath());
@@ -296,7 +296,7 @@ final class DBTestSupport {
                     CommitId parent = r.parent == null ? null : r.parent.getCommit();
                     nodes.add(new DBCommitNode(r.pointer.getCheckpoint(),
                             r.pointer.getCommit(), parent,
-                            new DataDiff<>(
+                            DataDiff.create(
                                     t -> JavaDiffSpec.applyOps(r.ops, true, t),
                                     t -> JavaDiffSpec.applyOps(r.ops, false, t)),
                             r.pointer.getSha()));

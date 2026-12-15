@@ -443,7 +443,11 @@
     (if (= db absent)
       [:no-change]
       (let [^DBUpdateResult r (.commit session pointer
-                                       (DataItem/wrap db) meta)]
+                                       (DataItem/wrap
+                                         (-> (Databases/get)
+                                             (.spec dbid)
+                                             (.getSpec)
+                                             (.getTypes)) db) meta)]
         (cond
           (.isSuccess r) [:committed]
           (nil? (.getError r)) [:no-change]
