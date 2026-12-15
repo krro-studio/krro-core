@@ -227,7 +227,7 @@ class DiffPerformanceTest {
         CountingMap m = new CountingMap(raw);
         DataItem old = DataItem.map(m), next = DataItem.map(m);
 
-        assertTrue(SPEC.diff(TYPES, old, next).isEmpty(), "无变化不产出 op");
+        assertTrue(SPEC.diffDataItem(TYPES, old, next).isEmpty(), "无变化不产出 op");
         assertEquals(2 * n, m.enumerated,
                 "顶层把两棵树各枚举一遍 N 个键 = O(N)，这是与 logN 的已知差距");
     }

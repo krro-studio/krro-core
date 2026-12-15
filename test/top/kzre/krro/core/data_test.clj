@@ -98,13 +98,44 @@
       (is (instance? DataItem it))
       (is (= v back) (str "roundtrip " (pr-str v))))))
 
+(deftest value->data-is-idempotent-on-expanded-trees
+  (testing "DataItem 对用户不可见：展开态直接进边界，不要求先包装"
+    (doseq [v [nil 1 2.5 "s" :nothing 'sym \c
+               {:a [1 :nothing {:b nil}]} [1 [:k]] root u1]]
+      (is (= v (value->data v)) (str "expanded " (pr-str v)))
+      (is (= v (value->data (->data-item empty-dts v)))
+          (str "closed " (pr-str v)))))
+  (testing "混合态：封闭容器里嵌展开态叶子，仍展开成同一棵树"
+    (let [it (->data-item empty-dts {:a [1 {:b :nothing}]})
+          back (value->data it)]
+      (is (= {:a [1 {:b :nothing}]} back))
+      (is (= back (value->data back))))))
+
 (deftest container-children-stay-bare
   (let [it (->data-item empty-dts {:a [1 {:b 2}]})
         m  (.getData ^DataItem it)]
+    (is (instance? DataItem it) "path 根不得不包成 DataItem")
     (is (instance? java.util.Map m))
     (let [v (.get ^java.util.Map m :a)]
       (is (instance? java.util.List v))
-      (is (instance? DataItem (.get ^java.util.List v 0))))))
+      (is (= 1 (.get ^java.util.List v 0)) "裸标量是糖，不包 DataItem")
+      (is (not (instance? DataItem (.get ^java.util.List v 0))))
+      (is (= {:b 2} (.get ^java.util.List v 1))))))
+
+(deftest only-instance-leaves-and-path-root-are-wrapped
+  (testing "标量糖 + 容器糖：只有类型化实例叶子与 path 根不得不包"
+    (let [proxy (reify IProxy (materialize [_] "x"))
+          it    (->data-item empty-dts {:a [1 nil :k "s"]
+                                        :blob proxy})
+          m     (.getData ^DataItem it)]
+      (is (instance? DataItem it))
+      (let [l (.get ^java.util.Map m :a)]
+        (doseq [x l]
+          (is (not (instance? DataItem x)) (str "裸标量子项不包装: " (pr-str x))))
+        (is (= [1 nil :k "s"] (vec l))))
+      (let [b (.get ^java.util.Map m :blob)]
+        (is (instance? DataItem b) "IProxy 叶子必须包成 INSTANCE")
+        (is (identical? proxy (.getData ^DataItem b)))))))
 
 ;; ══════════════════════════════════════════
 ;; RT 注入的 SPI：门面类型区分 + Java 结构应用器
@@ -127,26 +158,10 @@
     (is (instance? DataItemDiff di))
     (is (= u1 (value->data (.apply di (item root)))))))
 
-(deftest spi-is-one-binary-method-returning-an-interface
-  (let [ms (.getDeclaredMethods Databases$DatabaseDiffSpec)]
-    (is (= 1 (count ms)) "SPI 只剩 diff(old, next) 一个方法")
-    (is (= "diff" (.getName (first ms))))
-    (is (= DataItemDiff (.getReturnType (first ms))))
-    (is (= [DataTypeRegistry DataItem DataItem]
-           (vec (.getParameterTypes (first ms))))))
-  (let [dd (.diff ^Databases$DatabaseDiffSpec d/db-diff-spec
-                  empty-dts (item root) (item u1))]
-    (is (instance? DatabaseDiff dd))
-    (is (instance? DataItemDiff dd))
-    (is (false? (.isEmpty dd)))
-    (is (= u1 (value->data (.apply dd (item root)))))
-    (testing "ops 只作履约面编码出口，仍为封闭 Oplog"
-      (is (every? #(instance? Oplog %) (.getOps dd)))
-      (is (= u1 (apply-ops-forward root (.getOps dd)))))))
 
 (deftest datadiff-inverse-does-not-modify-base
-  (let [dd   (.diff ^Databases$DatabaseDiffSpec d/db-diff-spec
-                    empty-dts (item root) (item u1))
+  (let [dd   (.diffDatabase ^Databases$DatabaseDiffSpec d/db-diff-spec
+                            empty-dts (item root) (item u1))
         base (item u1)
         back (.inverse dd)]
     (is (instance? DataItemDiff back))

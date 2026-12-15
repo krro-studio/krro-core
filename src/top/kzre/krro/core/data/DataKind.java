@@ -11,11 +11,13 @@ package top.kzre.krro.core.data;
  * {@code java.util.List} 容器，递归。容器本体由 Java 集合接口承载，Kotlin 侧按
  * {@code DataItem.getKind()} 与集合接口分支，不解释内容、不转型到 Clojure 容器类。
  *
- * <p><b>糖与充分性</b>：容器内部直接用裸集合是省掉一层 {@code DataItem} 包装的
- * 语法糖，用于减少对象构造；<b>不能因此删除本枚举的四个值</b>。顶层值
- * （oplog item / checkpoint root / seed）签名固定为 {@code DataItem}，容器项必须由
- * {@link #MAP} / {@link #VECTOR} 标注，叶子项由 {@link #EDN_SCALAR} /
- * {@link #INSTANCE} 标注，四态缺一即不充分。
+ * <p><b>糖与充分性</b>：容器内部直接用裸集合、标量叶子直接用裸标量，都是
+ * 省掉一层 {@code DataItem} 包装的语法糖，用于减少对象构造与 GC 压力；
+ * <b>不能因此删除本枚举的四个值</b>。只有类型化实例叶子（IProxy / 已注册
+ * IDataType 实例）必须由 {@link #INSTANCE} 承载，以及顶层值（oplog item /
+ * checkpoint root / seed，即 path 根）签名固定为 {@code DataItem}：容器项由
+ * {@link #MAP} / {@link #VECTOR} 标注、标量由 {@link #EDN_SCALAR} 标注、
+ * 实例由 {@link #INSTANCE} 标注，四态缺一即不充分。
  */
 public enum DataKind {
     /**

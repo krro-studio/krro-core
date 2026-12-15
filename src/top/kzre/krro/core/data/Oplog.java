@@ -5,7 +5,7 @@ import clojure.lang.Keyword;
 import java.util.List;
 
 /**
- * 一条 AOF 操作的封闭 Java 值形态，同时是内存执行形态与盘形态。
+ * 一条 提交记录 操作的封闭 Java 值形态，同时是内存执行形态与盘形态。
  * {@code data.clj} 的 {@code diff-at} 直接产出 {@link Oplog} 向量，
  * {@code op-apply} 按 {@code (.getValue (.getKind op))} 分派，不再有 EDN op map。
  *
@@ -15,9 +15,10 @@ import java.util.List;
  * 其元素；排序与应用顺序由 Clojure 引擎的 {@code op-compare} 负责。
  *
  * <p>{@link #getOldItem()} / {@link #getNewItem()} 是顶层的 {@link DataItem}：
- * 叶子由 {@code EDN_SCALAR} / {@code INSTANCE} 承载，容器项由 {@code MAP} /
- * {@code VECTOR} 标注，其内部子项是合法值（DataItem 叶子或裸 Map / List 容器），
- * 由 db 侧 {@code RecordCodec} 运行时分派编解码，不强制每个子项都是 DataItem。
+ * 标量由 {@code EDN_SCALAR} 标注、类型化实例由 {@code INSTANCE} 承载，容器项由
+ * {@code MAP} / {@code VECTOR} 标注，其内部子项是合法值（裸标量糖、
+ * {@code DataItem} 的 INSTANCE 叶子或裸 Map / List 容器糖），
+ * 由 db 侧 `DBCodecV1` 运行时分派编解码，不强制每个子项都是 DataItem。
  *
  * <p>DIFF 直接持有 {@link DataDiff} 内存对象：应用时走 apply/undo，不做字节往返。
  * {@link #getTypeKey()} 仅为落盘序列化标识；落盘时按它找回 IDataType，由

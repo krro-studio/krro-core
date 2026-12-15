@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.reframe.reframe
+(ns ^:deprecated top.kzre.krro.core.reframe.reframe
   "多实例事件流框架，完全对齐 re-frame API 风格。
    事件处理器按 app-id 隔离；
    副作用及订阅按 app-id 隔离；

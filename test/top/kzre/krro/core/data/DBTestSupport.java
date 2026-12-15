@@ -61,11 +61,11 @@ final class DBTestSupport {
 
     static DBSession session(Keyword id) { return Databases.createSession(id); }
 
-    /** 顶层值树：一个 MAP 型 DataItem，子项为 EDN_SCALAR 叶子。 */
+    /** 顶层值树：一个 MAP 型 DataItem，子项是裸标量糖（不递归包装）。 */
     static DataItem map(Object... kv) {
         LinkedHashMap<String, Object> m = new LinkedHashMap<>();
         for (int i = 0; i < kv.length; i += 2) {
-            m.put((String) kv[i], DataItem.scalar(kv[i + 1]));
+            m.put((String) kv[i], kv[i + 1]);
         }
         return DataItem.map(m);
     }
@@ -98,15 +98,25 @@ final class DBTestSupport {
 
     /**
      * 只做一层 map 的结构 diff：逐键产出 REPLACE op，路径为 [key]。
-     * SPI 只有 diff(old, next) 一个方法；求出的 ops 直接交给
-     * {@link Databases#wrapDataItemDiff} 包装成 core 唯一的结构应用器，夹具不再自写
-     * 第二份 apply / inverse 实现。
+     * SPI 按规范分离：diffDatabase 走根级契约，diffDataItem 由接口默认方法
+     * 委托；求出的 ops 直接交给 {@link Databases#wrapDataItemDiff} 包装成
+     * core 唯一的结构应用器，夹具不再自写第二份 apply / inverse 实现。
      */
     static final class JavaDiffSpec implements Databases.DatabaseDiffSpec {
         @Override
-        public DataItemDiff diff(DataTypeRegistry types, DataItem old, DataItem next) {
-            // types 由 SPI 签名要求；纯结构 diff 不依赖类型集
-            return Databases.wrapDataItemDiff(types, diffOps(types, old, next));
+        public DatabaseDiff diffDatabase(DataTypeRegistry types, DataItem old, DataItem next) {
+            // types 由 SPI 签名要求；纯结构 diff 不依赖类型集。
+            // core 唯一应用器同时满足 DataItemDiff 与 DatabaseDiff 两个契约，
+            // 根级方法在此按 SPI 声明的规范取出，无需另造对象。
+            return (DatabaseDiff) Databases.wrapDataItemDiff(types, diffOps(types, old, next));
+        }
+
+        @Override
+        public DatabaseDiff diffDataItem(DataTypeRegistry types, DataItem old, DataItem next) {
+            // types 由 SPI 签名要求；纯结构 diff 不依赖类型集。
+            // core 唯一应用器同时满足 DataItemDiff 与 DatabaseDiff 两个契约，
+            // 根级方法在此按 SPI 声明的规范取出，无需另造对象。
+            return (DatabaseDiff) Databases.wrapDataItemDiff(types, diffOps(types, old, next));
         }
 
         /** 求封闭 ops 序列；应用与反向一律由 core 的 wrap 应用器承担。 */
@@ -117,14 +127,30 @@ final class DBTestSupport {
             for (Object k : om.keySet()) keys.put(k, k);
             for (Object k : nm.keySet()) keys.put(k, k);
             for (Object k : keys.keySet()) {
-                Object a = om.get(k), b = nm.get(k);
-                if (same(a, b)) continue;
+                // 标量糖后裸 nil 是合法子项值，必须用 containsKey 区分
+                // 「键缺席」与「存在且值为 nil」，不能再用 get() == null 判缺席
+                boolean hasA = om.containsKey(k), hasB = nm.containsKey(k);
+                Object a = hasA ? om.get(k) : null;
+                Object b = hasB ? nm.get(k) : null;
+                if (hasA == hasB && same(a, b)) continue;
                 List<Object> path = Collections.singletonList(k);
-                if (a == null) ops.add(Oplog.insert(path, (DataItem) b));
-                else if (b == null) ops.add(Oplog.delete(path, (DataItem) a));
-                else ops.add(Oplog.replace(path, (DataItem) a, (DataItem) b));
+                if (!hasA) ops.add(Oplog.insert(path, asItem(b)));
+                else if (!hasB) ops.add(Oplog.delete(path, asItem(a)));
+                else ops.add(Oplog.replace(path, asItem(a), asItem(b)));
             }
             return ops;
+        }
+
+        /**
+         * Oplog 的 oldItem / newItem 签名固定为 {@link DataItem}，这是 path 根的
+         * 不得不包装：容器子项可以是裸标量糖、裸容器糖或 DataItem 的 INSTANCE
+         * 叶子，传进 Oplog 工厂前归一成带形态标记的数据项。裸 nil 即 EDN_SCALAR。
+         */
+        private static DataItem asItem(Object v) {
+            if (v instanceof DataItem) return (DataItem) v;
+            if (v instanceof Map) return DataItem.map(v);
+            if (v instanceof List) return DataItem.vector(v);
+            return DataItem.scalar(v);
         }
 
         /** 夹具内部便利：委托 core 唯一的 Java 结构应用器，不自写第二份。 */

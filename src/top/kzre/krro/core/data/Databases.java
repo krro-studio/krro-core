@@ -71,12 +71,13 @@ public final class Databases {
      * {@link #setDatabaseDiffSpec} 换实现。
      */
     public interface DatabaseDiffSpec {
+        DataItemDiff diffDatabase(DataTypeRegistry types, DataItem old, DataItem next);
         /**
          * 求 {@code old → next} 的变换，以 {@link DataItemDiff} 接口表达。
          * {@link DatabaseDiff} 只作为「数据库根也是一个 DataItem」的契约
          * 标记，不出现在任何 SPI / 门面 / 履约面方法签名上。
          */
-        DataItemDiff diff(DataTypeRegistry types, DataItem old, DataItem next);
+        DataItemDiff diffDataItem(DataTypeRegistry types, DataItem old, DataItem next);
     }
 
     /**
@@ -122,7 +123,7 @@ public final class Databases {
      */
     public static DatabaseDiff createDatabaseDiff(DataTypeRegistry types,
                                                   DataItem old, DataItem next) {
-        DataItemDiff d = spec().diff(types, old, next);
+        DataItemDiff d = spec().diffDatabase(types, old, next);
         if (!(d instanceof DatabaseDiff)) {
             throw new IllegalStateException(
                     "Databases: db-diff-spec 未产出数据库根级 DatabaseDiff");
@@ -138,7 +139,7 @@ public final class Databases {
      */
     public static DataItemDiff createDataItemDiff(DataTypeRegistry types,
                                                   DataItem old, DataItem next) {
-        return spec().diff(types, old, next);
+        return spec().diffDataItem(types, old, next);
     }
 
     /**

@@ -1,15 +1,10 @@
 (ns top.kzre.krro.core.log
-  "日志宏"
-  (:require
-    [clojure.spec.alpha :as s]))
-;; TODO 桥接 tools.log, 包一层门面，不要重新做
-
-(s/def ::log-level #{:trace :debug :info :warn :error })
+  "日志宏")
 
 (def ^:dynamic *log-enabled* false)
-(def ^:dynamic *current-log-level* :info)
+(def ^:dynamic *log-level* :info)
 
-(defn- level-value [level]
+(defn- level-number [level]
   (case  level
     :trace 5
     :debug 4
@@ -17,17 +12,30 @@
     :warn 2
     :error 1))
 
-(defmacro log [log-level body]
-  )
+(defn- coerce
+  "把参数转成可安全拼接的字符串。
+   非字符串用 pr-str + try/catch——防循环引用 / 栈溢出。
+   宏内部使用——不作为公共 API。"
+  [x]
+  (if (string? x)
+    x
+    (try
+      (pr-str x)
+      (catch Throwable _
+        (str "#<unprintable:" (.getName (class x)) ">")))))
 
-(defmacro log-leveled [level & body]
+(defmacro log [level params]
+  (binding [*out* *err*]
+        (print (coerce params))))
+
+(defmacro log-leveled [level params]
   (when (and *log-enabled*
-             (>= (level-value level) (level-value *current-log-level*)))
-    `(log ~level ~@body)))
+             (>= (level-number level) (level-number *log-level*)))
+    `(log ~level ~params)))
 
 
-(defmacro trace [& opts] `(log-leveled :info ~@opts))
-(defmacro debug [& opts] `(log-leveled :debug ~@opts))
-(defmacro info [& opts] `(log-leveled :info ~@opts))
-(defmacro warn [& opts] `(log-leveled :warn ~@opts))
-(defmacro error [& opts] `(log-leveled :info ~@opts))
+(defmacro trace [& opts] `(log-leveled :info ~opts))
+(defmacro debug [& opts] `(log-leveled :debug ~opts))
+(defmacro info [& opts] `(log-leveled :info ~opts))
+(defmacro warn [& opts] `(log-leveled :warn ~opts))
+(defmacro error [& opts] `(log-leveled :info ~opts))

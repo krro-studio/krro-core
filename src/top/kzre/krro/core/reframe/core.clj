@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.reframe.core
+(ns ^:deprecated top.kzre.krro.core.reframe.core
   (:require
     [top.kzre.krro.core.reframe.reframe]
     [top.kzre.krro.core.reframe.transaction]
