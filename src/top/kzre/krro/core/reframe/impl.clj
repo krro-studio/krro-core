@@ -32,9 +32,11 @@
 
    handler、path 拦截器、订阅看到的都是 Clojure 持久化值树（map/vector +
    裸叶子），与旧 ns 完全一致：**DataItem 是对用户不可见的封闭承载**，
-   只在为 diff 准备的必要时刻由框架构造，绝不要求用户构造。转换复用
-   top.kzre.krro.core.data 的私有值树边界 var（与 core 测试同样的 #' 手法），
-   不重写一份 ->data-item / value->data，也不物化 IProxy 叶子。
+   只在为 diff 准备的必要时刻由 ->item 包一次顶层。转换直接调 core 的
+   公开值树边界 var（->data-item / value->data），不取 Var、不重写一份。
+   core 只做 O(1) 顶层分派：不递归、不重建、不物化 IProxy 叶子；子项的
+   形态判定 / INSTANCE 包装 / 合法性校验由 Kotlin 编解码标准在写盘遍历
+   时零开销承担，顶层非法值直接抛，不由框架替用户修补。
 
    ## :co 异步分支：显式拒绝 db 提交，副作用并发执行
 
@@ -73,8 +75,9 @@
   (:import [top.kzre.krro.core.data DataItem DataTypeRegistry Databases DBSession
             DBLogMeta DBUpdateResult DBOptimisticLockException]))
 
-;; require top.kzre.krro.core.data 同时保证 db-diff-spec 已由该 ns 绑定：
-;; 纯靠 Databases 这个 Java 门面不会触发 Clojure 内核加载。
+;; require top.kzre.krro.core.data：值树边界的两个公开 var（->data-item /
+;; value->data）与 Clojure 求值内核都在该 ns，Databases 门面只静态取 Var
+;; 并 invoke、不加载 ns；本 ns 的 :require 就是调用方负责加载的那一处。
 
 (declare subscribe execute-fx invalidate-db-signal process-event dispatch start-co! report-failure!)
 
@@ -93,35 +96,18 @@
 (def ^:private max-commit-retries 3)
 
 ;; ═══════════════════════════════════════
-;; 值树边界（复用 core 内核，不重写转换）
+;; 值树边界（直接调 core 公开 var，不重写转换）
 ;; ═══════════════════════════════════════
 
-(defn- types-of
-  "per-DB 类型集：Databases/get().spec(dbid).getSpec().getTypes()。
-   类型集是 per-DB 的，不是全局的。"
-  [dbid]
-  (let [r (.spec (Databases/get) dbid)]
-    (when-not (.isSuccess r)
-      (throw (ex-info (str "DB spec 查询失败: " dbid)
-                      {:dbid dbid :error (.getError r)})))
-    (.getTypes (.getSpec r))))
-
-(defn- ->item
-  "Clojure 值树 → DataItem：**全 ns 唯一的包装点**，只在 .commit 边界
-   （DBSession 内部紧接着就要调 createDatabaseDiff，即 diff 前的必要构造）
-   发生一次。用户侧永远只见 Clojure 值树，不构造 DataItem。
-   复用 core 的私有值树边界 var；DataItem 入参原样返回，不物化叶子。"
-  [^DataTypeRegistry types v]
-  (if (instance? DataItem v)
-    v
-    (#'d/->data-item types v)))
-
 (defn- ->clj
-  "封闭表示 / 展开态 → Clojure 持久化值树。复用 core 的私有 value->data；
-   它已对展开态幂等，裸标量、keyword、已注册实例、IProxy 原样返回，
-   容器展开只在这一层发生——不会因用户值树里出现裸叶子而抛异常。"
+  "顶层封闭 DataItem → Clojure 展示值树。直接调 core 的公开 value->data：
+   它**只拆最外一层壳**（包装只在 path 根），载荷本身就是实现方直接
+   构造的 Clojure 持久化值树，内部的 DataItem INSTANCE 叶子是值形态、
+   原样保留。对展开态幂等，不会因用户值树里出现裸叶子而抛异常。"
   [v]
-  (#'d/value->data v))
+  (if (instance? DataItem v)
+    (.getData ^DataItem v)
+    v))
 
 ;; ═══════════════════════════════════════
 ;; Signal 适配层
@@ -457,7 +443,7 @@
     (if (= db absent)
       [:no-change]
       (let [^DBUpdateResult r (.commit session pointer
-                                       (->item (types-of dbid) db) meta)]
+                                       (DataItem/wrap db) meta)]
         (cond
           (.isSuccess r) [:committed]
           (nil? (.getError r)) [:no-change]

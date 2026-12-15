@@ -11,23 +11,47 @@
     [top.kzre.krro.core.keymap :as km]
     [top.kzre.krro.core.message :as msg]
     [top.kzre.krro.core.ui.protocol :as ui]
-    [top.kzre.krro.core.util.naming :as naming]
     [top.kzre.krro.core.window :as win]))
+
+(def ^:private fundamental-mode* :krro.core/fundamental)
+
+(defn fundamental-mode [] fundamental-mode*)
+
+(defn- naming-keyword-subfix
+  "在 mode-id 的名称后追加后缀，保留原始命名空间。
+   例如: (naming-keyword-subfix :krro.painting/painting \"activate-mode!\")
+         => :krro.painting/painting-activate-mode!"
+  [mode-id suffix]
+  (let [ns-part    (namespace mode-id)
+        name-part  (name mode-id)
+        prefix     (if ns-part (str ns-part "/") "")]
+    (keyword (str prefix name-part suffix))))
+
+(defn- naming-keyword-around
+  "在 mode-id 的名称前后同时添加前缀和后缀，保留原始命名空间。
+   例如: (naming-keyword-around :krro.painting/painting \"toggle-\" \"-mode!\")
+         => :krro.painting/toggle-painting-mode!"
+  [mode-id prefix suffix]
+  (let [ns-part    (namespace mode-id)
+        name-part  (name mode-id)
+        ns-prefix  (if ns-part (str ns-part "/") "")]
+    (keyword (str ns-prefix prefix name-part suffix))))
 
 
 ;; ── Hook 关键字生成 ──────────────────────────────
 (defn- enter-hook-key [mode-id]
-  (naming/naming-keyword-subfix mode-id "-mode-enter-hook"))
+  (naming-keyword-subfix mode-id "-mode-enter-hook"))
 
 (defn- exit-hook-key [mode-id]
-  (naming/naming-keyword-subfix mode-id "-mode-exit-hook"))
+  (naming-keyword-subfix mode-id "-mode-exit-hook"))
 
 ;; ── 模式注册表 ──────────────────────────────────
 (defonce ^:private mode-registry (atom {}))
-;; TODO name 换成可选参数
+
+;; TODO 不再使用 kwargs
 (defn make-major-mode
   [id  & {:keys [name parent keymap layout variables after-hook]
-              :or {parent :krro.core/fundamental}}]
+              :or {parent fundamental-mode*}}]
   (cond-> {:id id, :name (or name (str id)), :parent parent}
           keymap  (assoc :keymap (km/keymap* keymap))
           layout  (assoc :layout layout)
@@ -165,12 +189,12 @@
 
 (defn fundamental-activate!
   ([] (fundamental-activate! (win/active-frame)))
-  ([f] (activate-major-mode! :krro.core/fundamental f)))
+  ([f] (activate-major-mode! fundamental-mode* f)))
 
 (defn deactivate-major-mode!
   ([mode-id] (deactivate-major-mode! mode-id (win/active-frame)))
   ([mode-id f]
-   (when (not= :krro.core/fundamental mode-id)
+   (when (not= fundamental-mode* mode-id)
      (exit-major-mode! mode-id f)
      (fundamental-activate! f))))
 
@@ -200,8 +224,8 @@
      - mode-id: mode 的唯一标识符（关键字）
      - opts:    额外的键值对选项，会原样传递给 mode/make-major-mode"
   [mode-id & {:keys [name] :as opts}]
-  (let [activate-cmd   (naming/naming-keyword-around mode-id "activate-" "-mode")
-        deactivate-cmd (naming/naming-keyword-around mode-id "deactivate-" "deactivate-mode")]
+  (let [activate-cmd   (naming-keyword-around mode-id "activate-" "-mode")
+        deactivate-cmd (naming-keyword-around mode-id "deactivate-" "deactivate-mode")]
     (reg-mode (apply make-major-mode mode-id  (mapcat identity opts)))
     (cmd/reg-command activate-cmd
                            (fn [project & [f]] (activate-major-mode! mode-id (or f (win/active-frame))) project)
@@ -218,9 +242,9 @@
      - name:    mode 的显示名称（字符串）
      - opts:    额外的键值对选项，会原样传递给 mode/make-minor-mode"
   [mode-id  & {:keys [name] :as opts}]
-  (let [activate-cmd   (naming/naming-keyword-around mode-id "activate-" "-mode")
-        deactivate-cmd (naming/naming-keyword-around mode-id "deactivate-" "-mode")
-        toggle-cmd     (naming/naming-keyword-around mode-id "toggle-" "-mode")]
+  (let [activate-cmd   (naming-keyword-around mode-id "activate-" "-mode")
+        deactivate-cmd (naming-keyword-around mode-id "deactivate-" "-mode")
+        toggle-cmd     (naming-keyword-around mode-id "toggle-" "-mode")]
     (reg-mode (apply make-minor-mode mode-id  (mapcat identity opts)))
     (cmd/reg-command activate-cmd
                            (fn [project & [f]] (activate-minor-mode! mode-id (or f (win/active-frame))) project)

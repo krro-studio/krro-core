@@ -7,7 +7,7 @@ import java.util.Objects;
  *
  * <p>对应原 Clojure {@code (defrecord DataDiff [apply undo])}：
  * 两个字段现在都是 {@link IDiff}，本类额外提供 apply/undo 便捷方法，
- * Clojure 引擎侧只需调用 {@code .apply} / {@code .undo}。
+ * 求值内核与应用器只需调用 {@code .apply} / {@code .undo}。
  *
  * @param <T> 被变换的实例类型
  */

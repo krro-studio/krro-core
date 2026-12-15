@@ -1,10 +1,11 @@
 package top.kzre.krro.core.data;
 
 import clojure.lang.Keyword;
+import clojure.lang.PersistentArrayMap;
+import clojure.lang.RT;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -14,10 +15,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * JUnit 5 测试夹具（仅存在于测试源，不进 core/java 契约树）。
  *
- * <p>纯 Java 自洽，不加载 Clojure 命名空间：{@link JavaDiffSpec} 是
- * {@link Databases.DatabaseDiffSpec} 的一份结构 diff 实现，
- * {@link FakeDBManager} 是 {@link DBManager} 18 个方法的一份内存履约实现。
- * 两者都只实现够用的语义，不复制 Clojure 逻辑内核。
+ * <p>纯 Java 自洽、不注入 diff SPI：求值内核的 Clojure ns 由<b>调用方自己
+ * 加载</b>（见 {@link #install()}），{@link Databases} 只静态取 Var 并 invoke。值树一律用 Clojure 持久化容器构造（{@link RT#map} /
+ * {@link PersistentArrayMap#EMPTY}）。{@link JavaDiffSpec} 只是把 ops 委托给
+ * {@link Databases#wrapDataItemDiff} 的便利方法，{@link FakeDBManager} 是
+ * {@link DBManager} 18 个方法的一份内存履约实现。两者都只实现够用的语义，
+ * 不复制求值逻辑。
  */
 final class DBTestSupport {
 
@@ -25,7 +28,6 @@ final class DBTestSupport {
 
     static final DataTypeRegistry TYPES =
             new DataTypeRegistry(Collections.emptyList());
-    static final JavaDiffSpec SPEC = new JavaDiffSpec();
     private static final CheckpointId CP0 = new CheckpointId(0L);
     private static volatile boolean installed;
     private static final AtomicInteger SEQ = new AtomicInteger();
@@ -34,10 +36,12 @@ final class DBTestSupport {
         return Keyword.intern("junit." + name + "." + SEQ.incrementAndGet());
     }
 
-    /** 一次性的全局装配：DBManager 显式 install + 纯 Java diff SPI 注入。 */
+    /** 一次性的全局装配：调用方自己加载求值内核 ns，再显式 install DBManager。 */
     static synchronized void install() {
         if (installed) return;
-        Databases.setDatabaseDiffSpec(SPEC);
+        // Clojure 惯例：调用方负责把 ns 加载进运行时，门面不 require、不 deref。
+        RT.var("clojure.core", "require")
+                .invoke(clojure.lang.Symbol.intern("top.kzre.krro.core.data"));
         DBManager existing = null;
         try {
             existing = Databases.get();
@@ -61,16 +65,11 @@ final class DBTestSupport {
 
     static DBSession session(Keyword id) { return Databases.createSession(id); }
 
-    /** 顶层值树：一个 MAP 型 DataItem，子项是裸标量糖（不递归包装）。 */
-    static DataItem map(Object... kv) {
-        LinkedHashMap<String, Object> m = new LinkedHashMap<>();
-        for (int i = 0; i < kv.length; i += 2) {
-            m.put((String) kv[i], kv[i + 1]);
-        }
-        return DataItem.map(m);
-    }
+    /** 顶层值树：一个 MAP 型 DataItem，容器是 Clojure 持久化 map，
+     *  子项是裸标量糖（不递归包装）。 */
+    static DataItem map(Object... kv) { return DataItem.map(RT.map(kv)); }
 
-    static DataItem emptyMap() { return DataItem.map(new LinkedHashMap<String, Object>()); }
+    static DataItem emptyMap() { return DataItem.map(PersistentArrayMap.EMPTY); }
 
     /** 顶层 map 里某个键的叶子值；不存在返回 null。 */
     static Object at(DataItem item, String key) {
@@ -94,83 +93,18 @@ final class DBTestSupport {
     /** 触发一次内部刷盘屏障，让异步任务追上内存态。 */
     static void drain(DBSession s) { s.log(); }
 
-    // ──────────────────────── 纯 Java 结构 diff SPI ────────────────────────
+    // ──────────────────────── 纯 Java 测试辅助 ────────────────────────
 
     /**
-     * 只做一层 map 的结构 diff：逐键产出 REPLACE op，路径为 [key]。
-     * SPI 按规范分离：diffDatabase 走根级契约，diffDataItem 由接口默认方法
-     * 委托；求出的 ops 直接交给 {@link Databases#wrapDataItemDiff} 包装成
-     * core 唯一的结构应用器，夹具不再自写第二份 apply / inverse 实现。
+     * 只做一件事：把一段 ops 委托给 {@link Databases#wrapDataItemDiff} 恢复
+     * 的 Clojure 应用器执行。夹具<b>不注入任何 diff SPI</b>，也不自写
+     * 第二份结构 diff / apply / inverse 实现。
      */
-    static final class JavaDiffSpec implements Databases.DatabaseDiffSpec {
-        @Override
-        public DatabaseDiff diffDatabase(DataTypeRegistry types, DataItem old, DataItem next) {
-            // types 由 SPI 签名要求；纯结构 diff 不依赖类型集。
-            // core 唯一应用器同时满足 DataItemDiff 与 DatabaseDiff 两个契约，
-            // 根级方法在此按 SPI 声明的规范取出，无需另造对象。
-            return (DatabaseDiff) Databases.wrapDataItemDiff(types, diffOps(types, old, next));
-        }
-
-        @Override
-        public DatabaseDiff diffDataItem(DataTypeRegistry types, DataItem old, DataItem next) {
-            // types 由 SPI 签名要求；纯结构 diff 不依赖类型集。
-            // core 唯一应用器同时满足 DataItemDiff 与 DatabaseDiff 两个契约，
-            // 根级方法在此按 SPI 声明的规范取出，无需另造对象。
-            return (DatabaseDiff) Databases.wrapDataItemDiff(types, diffOps(types, old, next));
-        }
-
-        /** 求封闭 ops 序列；应用与反向一律由 core 的 wrap 应用器承担。 */
-        static List<Oplog> diffOps(DataTypeRegistry types, DataItem old, DataItem next) {
-            Map<?, ?> om = asMap(old), nm = asMap(next);
-            List<Oplog> ops = new ArrayList<>();
-            LinkedHashMap<Object, Object> keys = new LinkedHashMap<>();
-            for (Object k : om.keySet()) keys.put(k, k);
-            for (Object k : nm.keySet()) keys.put(k, k);
-            for (Object k : keys.keySet()) {
-                // 标量糖后裸 nil 是合法子项值，必须用 containsKey 区分
-                // 「键缺席」与「存在且值为 nil」，不能再用 get() == null 判缺席
-                boolean hasA = om.containsKey(k), hasB = nm.containsKey(k);
-                Object a = hasA ? om.get(k) : null;
-                Object b = hasB ? nm.get(k) : null;
-                if (hasA == hasB && same(a, b)) continue;
-                List<Object> path = Collections.singletonList(k);
-                if (!hasA) ops.add(Oplog.insert(path, asItem(b)));
-                else if (!hasB) ops.add(Oplog.delete(path, asItem(a)));
-                else ops.add(Oplog.replace(path, asItem(a), asItem(b)));
-            }
-            return ops;
-        }
-
-        /**
-         * Oplog 的 oldItem / newItem 签名固定为 {@link DataItem}，这是 path 根的
-         * 不得不包装：容器子项可以是裸标量糖、裸容器糖或 DataItem 的 INSTANCE
-         * 叶子，传进 Oplog 工厂前归一成带形态标记的数据项。裸 nil 即 EDN_SCALAR。
-         */
-        private static DataItem asItem(Object v) {
-            if (v instanceof DataItem) return (DataItem) v;
-            if (v instanceof Map) return DataItem.map(v);
-            if (v instanceof List) return DataItem.vector(v);
-            return DataItem.scalar(v);
-        }
-
-        /** 夹具内部便利：委托 core 唯一的 Java 结构应用器，不自写第二份。 */
+    static final class JavaDiffSpec {
+        /** 夹具内部便利：委托门面恢复的 Clojure 应用器，不自写第二份。 */
         static DataItem applyOps(List<Oplog> ops, boolean forward, DataItem base) {
             DataItemDiff d = Databases.wrapDataItemDiff(TYPES, ops);
             return (forward ? d : d.inverse()).apply(base);
-        }
-
-        private static Map<?, ?> asMap(DataItem i) {
-            return (Map<?, ?>) i.getData();
-        }
-
-        private static boolean same(Object a, Object b) {
-            if (a == b) return true;
-            if (a == null || b == null) return false;
-            if (a instanceof DataItem && b instanceof DataItem) {
-                DataItem x = (DataItem) a, y = (DataItem) b;
-                return x.getKind() == y.getKind() && same(x.getData(), y.getData());
-            }
-            return Objects.equals(a, b);
         }
     }
 

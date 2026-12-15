@@ -24,11 +24,15 @@ import java.util.concurrent.atomic.AtomicReference;
  * Database、往哪里提交 Database，参数只传 id。需要手动操作权威层时用
  * {@link #get()}。
  *
- * <p><b>RT 注入点</b>：{@link #DATABASE_DIFF_SPEC} 用 {@code RT.var} 保留出
- * {@code top.kzre.krro.core.data/db-diff-spec}。Clojure 侧加载该命名空间时
- * 绑定一个 {@link DatabaseDiffSpec}；本类两个 create 方法只经这个 Var 转发，
- * 不依赖任何 Clojure 具体类、不反射、不解析 EDN。Var 未绑定时明确抛
- * {@link IllegalStateException}，不静默降级、不返回 null。
+ * <p><b>求值内核在 Clojure 侧</b>：值树容器一律是 Clojure 持久化容器，
+ * {@code top.kzre.krro.core.data} 这个 ns 承担 {@code diff-at} 求值、
+ * {@code apply-ops} 应用与 path 根包装，实现方直接用 {@code assoc} /
+ * {@code get-in} 这一类原生操作，不做任何 Java 集合 ↔ Clojure 容器的适配。
+ * 本类按 Clojure 编译产物的惯例，只<b>静态取三个 RT Var</b>
+ * （{@code db-diff-spec} / {@code wrap-data-item-diff} /
+ * {@code ->data-item}）并直接 invoke；<b>不加载命名空间、不 deref、不缓存
+ * 根绑定</b>——ns 由调用方自己加载，Var 自身是 IFn，invoke 时按 Clojure
+ * 语义取当前绑定。装配层仍只需 {@link #install(DBManager)} 一项。
  *
  * <p><b>显式 install 只有 DBManager 一项，且 {@link #get()} 公开</b>：
  * DBManager 本身就是可对外使用的契约，{@link DBSession} 只是方便 API；
@@ -44,8 +48,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * {@code META-INF/services/top.kzre.krro.core.data.DBManager} 条目。
  *
  * <p>本类同时吸收代理判定与取值入口（旧 {@code Proxies}）：高频路径直接走
- * JVM 字节码的 {@code instanceof} 与接口调用，热点由 JIT 内联，不经过 Clojure
- * 函数或宏。{@link IProxy#materialize()} 幂等；是否缓存由注入实现决定，
+ * JVM 字节码的 {@code instanceof} 与接口调用，热点由 JIT 内联；Clojure 内核
+ * 也直接调 {@link #isProxy(Object)} / {@link #realize(Object)} 这两个静态方法，
+ * 不另写一份代理判据。{@link IProxy#materialize()} 幂等；是否缓存由注入实现决定，
  * 结果不得回填 {@link DataItem}，否则引用项判据失效。
  */
 public final class Databases {
@@ -53,8 +58,10 @@ public final class Databases {
     private Databases() {}
 
     /**
-     * Clojure 逻辑内核注入的 <b>唯一 SPI 方法</b>：求 {@code old → next} 的
-     * 变换，返回 {@link DataItemDiff} 接口表达的对象。
+     * <b>求 {@code old → next} 变换的契约</b>，由 Clojure 求值内核
+     * {@code top.kzre.krro.core.data} 的 {@code db-diff-spec} 实现，
+     * 经 {@link #spec()} 取用：Clojure 持久化容器原生支持结构共享与
+     * {@code assoc} 系列操作，不另做 Java 集合适配。
      *
      * <p><b>二元，不是列表</b>：diff 的本质是新旧两个值之间的变换，参数就是
      * {@code old} 与 {@code next}。早先把「一律显式 {@link List}、不用可变
@@ -64,46 +71,52 @@ public final class Databases {
      * {@code List<Oplog>} 当作跨桥的一等参数与返回值。现全部收敛：ops 包装
      * 在 {@link DataItemDiff} 里（{@code getOps} 只作履约面编码出口），
      * 正向执行走 {@code apply}、反向走 {@code inverse}、无变化走
-     * {@code isEmpty}，SPI 只剩这一个方法。
+     * {@code isEmpty}。
      *
-     * <p>{@code apply(old)} 等价于 {@code next}；不得修改入参。Clojure 侧
-     * 由 {@code db-diff-spec} 绑定本接口，装配层可经
-     * {@link #setDatabaseDiffSpec} 换实现。
+     * <p><b>两种规范由两个方法分别声明</b>，不再让一个方法返回两种规范、
+     * 再由门面用 {@code instanceof} 运行时校验：{@link #diffDatabase} 返回
+     * 数据库根级 {@link DatabaseDiff}，{@code diffDataItem} 返回通用
+     * {@link DataItemDiff}。二者求的是同一个变换（数据库根也是 DataItem），
+     * 但类型承诺在编译期就分开；{@code diffDataItem} 的默认实现委托
+     * {@code diffDatabase} 并向上转型，实现方只写一份差分逻辑。
+     *
+     * <p>{@code apply(old)} 等价于 {@code next}；不得修改入参。
      */
     public interface DatabaseDiffSpec {
-        DataItemDiff diffDatabase(DataTypeRegistry types, DataItem old, DataItem next);
         /**
-         * 求 {@code old → next} 的变换，以 {@link DataItemDiff} 接口表达。
-         * {@link DatabaseDiff} 只作为「数据库根也是一个 DataItem」的契约
-         * 标记，不出现在任何 SPI / 门面 / 履约面方法签名上。
+         * 求数据库根级 {@code old → next} 变换，返回 {@link DatabaseDiff}
+         * 契约：期待根级 Diff 的调用方拿到的是编译期确定的类型。
          */
-        DataItemDiff diffDataItem(DataTypeRegistry types, DataItem old, DataItem next);
+        DatabaseDiff diffDatabase(DataTypeRegistry types, DataItem old, DataItem next);
+
+        /**
+         * 求单个数据项变换，返回通用 {@link DataItemDiff} 契约：普通求值方
+         * 不被迫依赖 {@link DatabaseDiff} 标记。默认委托 {@link #diffDatabase}
+         * 并向上转型，实现方无需重复一份应用器。
+         */
+        default DataItemDiff diffDataItem(DataTypeRegistry types,
+                                          DataItem old, DataItem next) {
+            return diffDatabase(types, old, next);
+        }
     }
 
     /**
-     * <b>RT 注入点</b>：用 {@code RT.var} 把
-     * {@code top.kzre.krro.core.data/db-diff-spec} 保留出来，Clojure 侧加载
-     * 该命名空间时绑定 {@link DatabaseDiffSpec}。本类所有 create 方法只经
-     * 这个 Var 转发，不依赖任何 Clojure 具体类、不反射、不解析 EDN；
-     * 未绑定由 {@link #spec()} 明确报错，不静默降级、不返回 null。
+     * <b>Java 门面跨语言取 Clojure 求值内核</b>：与 Clojure 编译产物同惯例，
+     * 静态 {@link RT#var(String, String)} 取 {@link Var}，调用方负责先把
+     * {@code top.kzre.krro.core.data} 加载进运行时。Var 实现 {@code IFn}，
+     * {@code invoke} 自带「取当前绑定再调用」的 Clojure 语义，因此这里
+     * 既不加载命名空间、也不 deref、更不在静态初始化时冻结根绑定。
      */
-    private static final Var DATABASE_DIFF_SPEC
-            = RT.var("top.kzre.krro.core.data", "db-diff-spec");
+    private static final String KERNEL_NS = "top.kzre.krro.core.data";
+    private static final Var DB_DIFF_SPEC = RT.var(KERNEL_NS, "db-diff-spec");
+    private static final Var WRAP_DATA_ITEM_DIFF = RT.var(KERNEL_NS, "wrap-data-item-diff");
 
-    /** 由装配层注入 SPI（也可由 Clojure 侧 {@code def db-diff-spec} 绑定）。 */
-    public static void setDatabaseDiffSpec(DatabaseDiffSpec spec) {
-        DATABASE_DIFF_SPEC.bindRoot(spec);
+    /** Clojure ns 里 {@code db-diff-spec} 给出的实现；两方法按规范分离。 */
+    private static DatabaseDiffSpec spec() {
+        return (DatabaseDiffSpec) DB_DIFF_SPEC.invoke();
     }
 
-    /** 包内供 {@link DBSessionImpl} 取 SPI；未绑定明确报错。 */
-    static DatabaseDiffSpec spec() {
-        Object v = DATABASE_DIFF_SPEC.deref();
-        if (!(v instanceof DatabaseDiffSpec)) {
-            throw new IllegalStateException(
-                    "Databases: db-diff-spec 未注入 DatabaseDiffSpec");
-        }
-        return (DatabaseDiffSpec) v;
-    }
+
 
     /**
      * <b>{@link DatabaseDiff} 的唯一暴露点</b>：创建「数据库根 DataItem」
@@ -117,18 +130,12 @@ public final class Databases {
      * 契约方法，只有这条路径的调用方会被迫适配，走
      * {@link #createDataItemDiff} 的普通求值方不受影响。
      *
-     * <p>SPI 仍只返回 {@link DataItemDiff}（不对实现方做类型假设），本门面
-     * 在此做一次契约校验：注入的 SPI 没产出数据库根级标记时明确抛
-     * {@link IllegalStateException}，<b>不静默降级、不返回 null</b>。
+     * <p>由 {@link DatabaseDiffSpec#diffDatabase} 直接给出本契约，门面不做
+     * 运行时类型校验：规范由 SPI 方法签名在编译期分开，不静默降级、不返回 null。
      */
     public static DatabaseDiff createDatabaseDiff(DataTypeRegistry types,
                                                   DataItem old, DataItem next) {
-        DataItemDiff d = spec().diffDatabase(types, old, next);
-        if (!(d instanceof DatabaseDiff)) {
-            throw new IllegalStateException(
-                    "Databases: db-diff-spec 未产出数据库根级 DatabaseDiff");
-        }
-        return (DatabaseDiff) d;
+        return spec().diffDatabase(types, old, next);
     }
 
     /**
@@ -136,6 +143,8 @@ public final class Databases {
      * 数据库根也是一个 {@link DataItem}，故与
      * {@link #createDatabaseDiff} 求的是同一个变换，但<b>不做数据库级
      * 类型承诺</b>：普通求值方不该被迫依赖 {@link DatabaseDiff} 标记。
+     * 由 {@link DatabaseDiffSpec#diffDataItem} 给出，与根级门面走不同的
+     * 内核入口。
      */
     public static DataItemDiff createDataItemDiff(DataTypeRegistry types,
                                                   DataItem old, DataItem next) {
@@ -148,22 +157,16 @@ public final class Databases {
      * steps 与 {@link DBCommitNode} 的 {@link DataDiff} 载荷。
      *
      * <p>两个 create 是「给两个状态，求变换」；本方法是「已有变换的结构
-     * 描述，恢复求值能力」。它<b>不是新的抽象层</b>：返回的是 core 唯一
-     * 的 final 结构应用器 {@link DataItemDiffImpl}。{@code data.clj} 只计算
-     * ops、把结果直接交给本方法包装，不再自带第二份应用器；不调用 Clojure
-     * 运行时、不给 {@link DatabaseDiffSpec} 加第二个方法、不让 impl 自己
-     * 解释 ops 语义。
+     * 描述，恢复求值能力」。实现在 Clojure ns 的
+     * {@code wrap-data-item-diff}，应用器用 {@code assoc} / {@code dissoc}
+     * 直接构造 Clojure 持久化容器，不碰裸列表跨桥求值、不解释 ops 语义。
      *
-     * <p>ops 只在<b>履约面边界</b>以列表形态出现（AOF 解码产物），包装后
+     * <p>ops 只在<b>履约面边界</b>以列表形态出现（读盘解码产物），包装后
      * 求值侧一律走 {@code apply} / {@code inverse}，与
      * {@link DataItemDiff#getOps()} 作为「写盘编码出口」的口径对称。
-     *
-     * <p>返回通用 {@link DataItemDiff} 而非 {@link DatabaseDiff}：读盘恢复的
-     * 是结构变换，数据库根级标记只能由
-     * {@link #createDatabaseDiff} 这一唯一暴露点给出。
      */
     public static DataItemDiff wrapDataItemDiff(DataTypeRegistry types, List<Oplog> ops) {
-        return new DataItemDiffImpl(types, ops);
+        return (DataItemDiff) WRAP_DATA_ITEM_DIFF.invoke(types, ops);
     }
 
     // ─────────────────── DBManager：显式安装 + SPI 回退 ───────────────────
@@ -286,9 +289,11 @@ public final class Databases {
      * {@link DBSession#close()}（或被 GC 后由 phantom reaper 兜底）即释放，
      * 不永久占据内存。
      *
-     * <p>初始加载的权威链重放需要 ops 应用能力，故要求 Clojure 内核命名空间
-     * 已加载并绑定 {@code db-diff-spec}；未绑定时明确抛
-     * {@link IllegalStateException}，不以 seed 冒充权威态。
+     * <p>已有历史的初始加载需要 ops 应用能力（权威链重放），由调用方
+     * 已加载的 Clojure 求值内核提供，本类只静态取 Var 并 invoke。
+     * 新 DB 尚未落盘时
+     * 无链可重放，初始状态由 {@link DBManager#state(Keyword)}
+     * 直接给出 seed 与指向初始快照基线的 HEAD。
      */
     public static DBSession createSession(Keyword id) {
         Objects.requireNonNull(id, "id");

@@ -121,54 +121,6 @@ public interface DBManager {
      */
     DBHeadResult head(Keyword dbid, DBSnapshotPointer target);
 
-    // ─────────────────── 7. 历史压缩（Compaction） ───────────────────
-    //
-    // <p><b>重排序与分组</b>：下面九个方法严格按<b>序号 1..9</b> 排列；
-    // 序号把两类方法分开归类——
-    // <ul>
-    //   <li><b>基元方法 1 / 7 / 8 / 9</b>：最基元的压缩 API，能表达所有整理
-    //       工作；分别标 {@code <b>基元 1</b>}，{@code <b>基元 7</b>}，
-    //       {@code <b>基元 8</b>}，{@code <b>基元 9</b>}。基元 1 连基线一起
-    //       删，基元 9 保留 CHECKPOINT、只清派生 COMMIT 与旁支，精确互补。</li>
-    //   <li><b>HEAD 遍历便利方法 2 / 3 / 4 / 5 / 6</b>：基于 HEAD 指针沿溯源
-    //       链遍历定位的方便操作，只做定位 + 组合基元，不引入新能力；
-    //       分别标 {@code <b>遍历 2</b>} … {@code <b>遍历 6</b>}。</li>
-    // </ul>
-    // 序号连续可读，基元与遍历不交错混排成一组；共同结果类只有一个
-    // {@link DBCompactResult}，不一种形态一个类；成功时 getLog() 返回
-    // {@link DBLog.Kind#COMPACT} 日志。
-    //
-    // <p><b>共同规则（九个方法都必须保证）</b>：
-    // <ol>
-    //   <li><b>除非特别说明，否则整理方法不会影响 HEAD 指针所在的
-    //       CHECKPOINT，以及其所有的子分支</b>。「特别说明」的例外只有
-    //       遍历 4 与遍历 6：二者会以 HEAD 指针建立 / 重建 CHECKPOINT，
-    //       因此<b>会改变头指针</b>。</li>
-    //   <li><b>如果用户指定的区域精确指向 HEAD 指针所在 CHECKPOINT 区域</b>
-    //       （主要发生在基元 1），<b>返回会携带错误信息</b>：由
-    //       {@link DBCompactResult} 的 {@code error} 承载
-    //       {@link DBHeadCheckpointProtectedException}，不抛异常、不执行
-    //       整理。这是可判定的保护拒绝，调用方能与普通 I/O 故障区分。</li>
-    //   <li>保留下来的每个 COMMIT 必须能溯源到某个保留的 CHECKPOINT——
-    //       不存在「有 COMMIT 而无 CHECKPOINT 溯源」的游离子树。这种情况
-    //       数据根本无法恢复，因此它是 DBManager 必须维持的<b>不变量</b>，
-    //       不是需要额外调用清理方法去回收的状态；任何整理动作结束时都不
-    //       得留下这样的节点。</li>
-    //   <li>HEAD 所在的子树是权威分支；其余保留子树只是可达旁支，
-    //       {@link #head} 移动时仍按 {@link DBSnapshotPointer} 定位。</li>
-    // </ol>
-    // <p><b>为什么是多个方法而不是一个 spec 参数</b>：形态之间参数与语义
-    // 差别大，一个 spec 等于把接口变成带标签的联合类型。每种形态一个方法，
-    // 签名即语义；但结果形态一致，所以共用唯一结果类。反过来，<b>按数量 /
-    // 时间窗口、回收孤儿、保留 N 个 Checkpoint</b> 这类属于用户的策略决策：
-    // DBManager 无法编程判定「最近几个才算合适」，提供了也不能自动决断，
-    // 因此不进本接口；调用方若要，可先 {@link #history} 查树林自行决断，
-    // 再调基元。
-    // <p><b>树林</b>：没有历史压缩时状态是树；丢弃会在中间挖掉节点，剩下的
-    // 子树可能彼此失去共同根，树退化成树林（见 {@link DBHistoryForest}）。
-    // {@link DBCompactResult} 的 {@code head} / {@code keptCheckpoint} 标明
-    // 权威分支的保留边界。
-
     /**
      * <b>基元 1</b>：丢弃 {@code checkpoint} 指定的 CHECKPOINT，以及从它身上
      * 衍生的所有 COMMIT。

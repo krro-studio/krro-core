@@ -21,14 +21,14 @@ import java.util.List;
  * 取得，不自己 new 实现类、不定义协议或 record。约定与 {@link IDiff} 一致：
  * 不修改入参、自包含；{@link #inverse()} 给出配对互逆的反向变换。
  *
- * <p>容器内部允许裸 {@code java.util.Map} / {@code java.util.List} 作为语法糖，
+ * <p>容器内部允许 Clojure 持久化 Map / Vector 作为语法糖，
  * 但顶层签名固定为 {@link DataItem}，四态 {@link DataKind} 缺一即不充分。
  */
 public interface DataItemDiff extends IDiff<DataItem> {
 
     /**
      * 履约面编码出口：这条变换内部的封闭 ops 序列。
-     * <b>只由 DBManager / RecordCodec 写盘时取用</b>；求值侧一律走
+     * <b>只由 DBManager / DBCodecV1 写盘时取用</b>；求值侧一律走
      * {@code apply}，不据此自行差分或应用。
      */
     List<Oplog> getOps();

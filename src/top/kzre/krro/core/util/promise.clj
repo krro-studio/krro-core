@@ -14,8 +14,6 @@
 
      "
   (:refer-clojure :exclude [promise await])
-  (:require
-   [top.kzre.krro.core.util.assert :refer [assert-args]])
   (:import
    (clojure.lang IBlockingDeref IDeref IPending)
    (java.util.concurrent
@@ -33,6 +31,15 @@
     BiFunction
     Function
     Supplier)))
+
+(defmacro ^:private assert-args
+  [& pairs]
+  `(do (when-not ~(first pairs)
+         (throw (IllegalArgumentException.
+                  (str (first ~'&form) " requires " ~(second pairs) " in " ~'*ns* ":" (:line (meta ~'&form))))))
+       ~(let [more (nnext pairs)]
+          (when more
+            (list* `assert-args more)))))
 
 ;; ═══════════════════════════════════════════════
 ;; 类型

@@ -6,18 +6,18 @@ import java.util.List;
 
 /**
  * 一条 提交记录 操作的封闭 Java 值形态，同时是内存执行形态与盘形态。
- * {@code data.clj} 的 {@code diff-at} 直接产出 {@link Oplog} 向量，
- * {@code op-apply} 按 {@code (.getValue (.getKind op))} 分派，不再有 EDN op map。
+ * Clojure 求值内核 {@code diff-at} 直接产出 {@link Oplog} 序列，
+ * {@code apply-ops} 按 {@link #getKind()} 分派应用，不再有 EDN op map。
  *
  * <p>命名对齐：{@link Kind#INSERT} = {@code :insert}，{@link Kind#DELETE} =
  * {@code :remove}，{@link Kind#REPLACE} = {@code :replace}，{@link Kind#DIFF} =
  * {@code :diff}。{@link #getPath()} 是 opaque 的键序列，Kotlin 侧不排序、不解释
- * 其元素；排序与应用顺序由 Clojure 引擎的 {@code op-compare} 负责。
+ * 其元素；排序与应用顺序由 Clojure 内核的 {@code op-compare} 负责。
  *
  * <p>{@link #getOldItem()} / {@link #getNewItem()} 是顶层的 {@link DataItem}：
  * 标量由 {@code EDN_SCALAR} 标注、类型化实例由 {@code INSTANCE} 承载，容器项由
  * {@code MAP} / {@code VECTOR} 标注，其内部子项是合法值（裸标量糖、
- * {@code DataItem} 的 INSTANCE 叶子或裸 Map / List 容器糖），
+ * {@code DataItem} 的 INSTANCE 叶子或 Clojure 持久化容器糖），
  * 由 db 侧 `DBCodecV1` 运行时分派编解码，不强制每个子项都是 DataItem。
  *
  * <p>DIFF 直接持有 {@link DataDiff} 内存对象：应用时走 apply/undo，不做字节往返。
@@ -85,7 +85,7 @@ public final class Oplog {
     }
 
     /**
-     * 操作类型；value 仅作序列化编号，排序由 Clojure 引擎的 op-compare 负责。
+     * 操作类型；value 仅作序列化编号，排序由 Clojure 内核的 op-compare 负责。
      */
     public enum Kind {
         INSERT(0),
