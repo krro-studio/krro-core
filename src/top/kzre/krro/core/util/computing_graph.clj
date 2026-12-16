@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.util.computing-graph
+(ns ^:deprecated top.kzre.krro.core.util.computing-graph
   "计算图抽象——依赖图求解。
 
    采用 Kahn 算法：
@@ -54,11 +54,13 @@
 ;; 默认实现——Node record
 ;; ═══════════════════════════════════════════════
 
-(defrecord Node [id deps compute-fn]
+(defrecord Node [id deps compute-fn release-fn]
   INode
   (node-id    [_] id)
   (dependencies [_] deps)
-  (compute    [_ inputs] (compute-fn inputs)))
+  (compute    [_ inputs] (compute-fn inputs))
+  (release [_ v] (when release-fn
+                   (release-fn v))))
 
 (defn node
   "构造默认节点。
@@ -73,8 +75,11 @@
      (node :b [:a]    (fn [[a]]   (* a 2)))
      (node :c [:a]    (fn [[a]]   (+ a 1)))
      (node :d [:b :c] (fn [[b c]] (+ b c)))"
-  [id deps compute-fn]
-  (->Node id (vec deps) compute-fn))
+  [id deps {:keys [compute release]} ]
+  (->Node id (vec deps)
+          compute release))
+
+
 
 ;; ═══════════════════════════════════════════════
 ;; 计算图——预计算 Kahn 所需的索引

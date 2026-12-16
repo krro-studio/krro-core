@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.util.diff
+(ns ^:deprecated top.kzre.krro.core.util.diff
   "差分计算——把旧值表差分为新值表。
 
    ═══════════════════════════════════════════════

@@ -90,14 +90,19 @@ public interface DBSession extends AutoCloseable {
     /**
      * <b>是否自动清理历史，默认 true</b>。与「线性历史」
      * ({@link #setCacheLinearDiff}，默认 true) 一起构成默认配置：
-     * <b>线性历史 + 自动清理</b>，保证 CHECKPOINT 持续向前推进、占用维持
-     * 在合理范围，<b>磁盘空间不会无限增长</b>。
+     * <b>线性历史 + 自动清理</b>，<b>只做提交合并（基元 7）</b>，
+     * 占用维持在合理范围，<b>磁盘空间不会无限增长</b>。
      *
-     * <p><b>触发与推进</b>：当前 HEAD 所在 CHECKPOINT 的 original COMMIT
+     * <p><b>基线版本不动</b>：CHECKPOINT 是用户显式打的标签，任何情况下
+     * 都不得由自动策略移动；前移基线只由用户手动调 {@link #moveCheckpoint}。
+     * 折叠实施后中间 COMMIT 的 ops 已被路径覆盖消去与类型实例折叠压下来，
+     * CHECKPOINT 前进与否带来的额外开销收益已经不大——为那点收益偷偷改
+     * 用户打过的标签，违背最小惊讶原则。
+     *
+     * <p><b>触发与合并</b>：当前 HEAD 所在 CHECKPOINT 的 original COMMIT
      * 失效时（中间 COMMIT 被融并、原指针不再可观测），其下的中间 COMMIT
-     * 会<b>逐渐自动合并到 CHECKPOINT</b>——概念上即 CHECKPOINT 沿 COMMIT
-     * 方向向前移动：基线吸收掉这段变换，旧基线到新基线之间不再需要逐条
-     * COMMIT 才能重建。
+     * 由基元 7 <b>逐渐自动合并</b>，最终压到只剩 HEAD；<b>CHECKPOINT 基线
+     * 文件、id、origin 与 HEAD 溯源链一律不动</b>，不调用基元 8。
      *
      * <p><b>停止条件</b>：CHECKPOINT 存在分支时<b>无法自动前进</b>（前移会
      * 把旁支切走），与共同规则 1 保护 HEAD 所在 CHECKPOINT 及其所有子分支
@@ -105,7 +110,7 @@ public interface DBSession extends AutoCloseable {
      * CHECKPOINT 的 COMMIT。
      *
      * <p><b>默认组合的保证</b>：历史保持线性（无分叉）且本开关开启时，
-     * CHECKPOINT 总是会向前前进，占用总是在合理范围。清理以
+     * 提交合并总能推进，占用总是在合理范围。清理以
      * {@link #getMaxDiffCacheSize()} 为<b>近似目标</b>，<b>不保证严格一致，
      * 仅仅保证大概差不多</b>；阈值与触发时机是内部启发式，不是契约。
      */
@@ -285,8 +290,9 @@ public interface DBSession extends AutoCloseable {
      * {@link DBManager#detachCheckpointOrigin}）。清空溯源边后，该 CHECKPOINT
      * 成为根：<b>无法通过它往前回退到更早基线，跨 CHECKPOINT 的 undo 从
      * 这里断掉</b>；换来的是 {@link #setAutoPrune} 契约里「original COMMIT
-     * 失效 → CHECKPOINT 向前移动」被自动触发，从它衍生的 CHECKPOINT 仍能
-     * 自动清理。不改 HEAD、不删节点，成功时按结果的 {@code getHead()} 刷新
+     * 失效 → 中间 COMMIT 逐渐自动合并」被触发（基线版本仍不动），从它
+     * 衍生的 CHECKPOINT 仍能自动清理。不改 HEAD、不删节点，成功时按结果的
+     * {@code getHead()} 刷新
      * （head 不变即空操作）。<b>不在共同规则 1 / 2 的保护范围内</b>：落在
      * HEAD 所在 CHECKPOINT 同样合法，HEAD 依旧可从该基线恢复。这是用户主动
      * 的破坏性整理，不是配置项。

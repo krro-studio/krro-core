@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.util.promise
+(ns ^:deprecated top.kzre.krro.core.util.promise
   "Promise 抽象。Clojure 惯用的异步原语。
 
    内部包装 CompletableFuture 用于线程安全和执行器调度，

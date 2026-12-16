@@ -254,12 +254,26 @@ public interface DBManager {
     Result<DBCompactResult> rebuildHeadCheckpoint(Keyword dbid);
 
     /**
-     * <b>基元 7</b>：融并 COMMIT。把 {@code from} → {@code to} 之间一段连续的
-     * COMMIT 序列合成为一个 COMMIT：合成后的 DataDiff 与原序列等价（最终
-     * 数据不变），只减少步数与指针数量。被融并掉的中间 COMMIT 指针失效。
+     * <b>基元 7 = 历史折叠</b>：把 {@code from} → {@code to} 之间一段连续的
+     * COMMIT 序列合成为一个 COMMIT。不再只拼 ops：由 {@link OplogFold} 做
+     * 路径覆盖消去（core 的代数，与实例类型无关），由
+     * {@link IDataType#foldable()} / {@link IDataType#fold} 做实例内部差分
+     * 复合，产出与原序列<b>正向与反向都等价</b>的净 ops。中间载荷不再写盘，
+     * 步数、ops 数与 blob 写放大一起降下来。被融并掉的中间 COMMIT 指针失效。
      *
-     * <p>这是「折叠历史」的基元；与 {@link #moveCheckpoint} 配合可把图整理
-     * 成任意形状。
+     * <p><b>窗口是硬条件，任一不满足即 {@code Result.failure} 携带
+     * {@link DBFoldNonLinearException}</b>：线性链（{@code [from, to)} 内
+     * 每个节点出度恰为 1，{@code to} 出度不限——子指针整体重挂到融合节点）、
+     * 不跨 CHECKPOINT（CHECKPOINT 只能通过基元 8 移动）、以及
+     * <b>HEAD 若落在窗口内必须是 {@code to}</b>（中间覆盖 HEAD 会毁掉当前
+     * 状态）。有分支是<b>拒绝</b>而不是「遇分支即止」——后者是
+     * {@code DBSession#setAutoPrune} 的渐进语义。落在 HEAD 所在 CHECKPOINT
+     * 子树内同样合法：折叠不破坏 HEAD 的溯源求值。
+     *
+     * <p><b>日志丢失是折叠的固有语义</b>，与 git 的 squash / rebase 一样；
+     * 融合节点就是一条普通的净变换边 + 新 sha，{@link DBCommitNode} 不
+     * 标记「融合过」，旧→新位置由 {@link DBLog.Kind#COMPACT} 承载。
+     * 折叠动作不新增所有权释放点，凭据仍沿 Oplog 顶层载荷收集。
      */
     Result<DBCompactResult> mergeCommits(Keyword dbid,
                               DBSnapshotPointer from, DBSnapshotPointer to);
@@ -287,6 +301,25 @@ public interface DBManager {
      *   <li>CHECKPOINT 向上无 DataDiff 时移动失败（没有可迁移的变换）。</li>
      *   <li>向上 DataDiff 存在分支时，移动后<b>继承该分支</b>，不另造根。</li>
      * </ul>
+     *
+     * <p><b>前向移动的 origin 处理（拓扑 + sha 定序）</b>：重建方向恒为
+     * 「基线 root + 沿 COMMIT 方向重放变换」，{@code origin} 只是回指溯源边，
+     * 不承载「从基线往回走」的变换，因此<b>不支持从基线后退的表达</b>。
+     * <ul>
+     *   <li><b>origin 有效 ⇒ 重连拓扑</b>：新基线的 {@code origin} = 旧
+     *       CHECKPOINT 的 {@code origin}，溯源边跨过被吸收的 COMMIT 段；
+     *       指向段内最后一个 COMMIT 会随它一起被删、origin 悬空。按最小惊讶
+     *       原则，前移不该顺手丢掉回退能力——丢溯源是
+     *       {@link #detachCheckpointOrigin} 那种带显式代价的独立动作。</li>
+     *   <li><b>origin 无效 ⇒ 移动 + 即时删除旧提交</b>：没有可回接的锚点，
+     *       旧提交既不在可达 HEAD 链上也没有 origin 需要它们，不重连、不伪造
+     *       溯源。<b>不留不可达旁支</b>：允许「从基线反向应用」的路径保留会
+     *       让局部 tree 失去可靠起点，折叠 / 合并窗口判定与远程协作的 LCA
+     *       判定都要多一层资格检查。与恢复层的「被动残留、不自动回收」明确
+     *       区分：压缩是主动删文件。</li>
+     * </ul>
+     * 基线是用户显式打的标签，<b>自动策略（{@code DBSession#setAutoPrune}）
+     * 永远不调本方法</b>；前移只由用户手动操作。
      */
     Result<DBCompactResult> moveCheckpoint(Keyword dbid, DBSnapshotPointer checkpoint,
                                 long offset);
