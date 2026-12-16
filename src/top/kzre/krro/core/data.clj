@@ -50,6 +50,16 @@
    是标量合法性的单点拒绝处。Clojure 求值内核既不重复这套检查，也不为
    未变子树（`identical?` 短路）补检查。
 
+   ## op 载荷的应用
+
+   Oplog 的 old/new item 是 path 根那一层的封闭表示。应用时一律
+   `leaf-value` 拆一层得到裸值再 `assoc-in` 回值树——包括
+   `DataItem/instance` 载荷，拆完就是裸类型化实例叶子，绝不把壳带进
+   值树；顶层形态由 `apply-ops` 出口的 `DataItem/wrap` 重新给出。
+   `root-value` 保留 INSTANCE 壳只服务于 `diff-at` / `apply-ops` 的**输入
+   归一**（让 `:else` 分支的 `leaf-value` / `Databases/realize` 有稳定判据），
+   不用于写回。
+
    ## 顶层拆壳
 
    拆壳只是 `(if (instance? DataItem v) (.getData ^DataItem v) v)` 这一行：
@@ -225,6 +235,10 @@
 (defn- set-at [data p value]
   (if (empty? p) value (assoc-in-tree data p 0 value)))
 
+;; op 载荷是「path 根那一层的封闭表示」：应用时一律 leaf-value 拆一层，
+;; 得到裸值放回值树（子项不出现 DataItem，包括 INSTANCE 载荷拆成裸实例）；
+;; 顶层形态由 apply-ops 出口的 DataItem/wrap 重新给出。root-value 的
+;; INSTANCE 保留只用于 diff-at / apply-ops 的输入归一，不用于写回值树。
 (defn- apply-op [data ^Oplog op fwd]
   (let [p     (vec (or (.getPath op) []))
         root? (empty? p)
@@ -232,7 +246,7 @@
     (condp = k
       Oplog$Kind/INSERT
       (if fwd
-        (set-at data p (root-value (.getNewItem op)))
+        (set-at data p (leaf-value (.getNewItem op)))
         (if root?
           (throw (ex-info "根路径不允许反向 INSERT" {:op op}))
           (dissoc-in-tree data p)))
@@ -241,9 +255,9 @@
         (if root?
           (throw (ex-info "根路径不允许 DELETE" {:op op}))
           (dissoc-in-tree data p))
-        (set-at data p (root-value (.getOldItem op))))
+        (set-at data p (leaf-value (.getOldItem op))))
       Oplog$Kind/REPLACE
-      (set-at data p (root-value (if fwd (.getNewItem op) (.getOldItem op))))
+      (set-at data p (leaf-value (if fwd (.getNewItem op) (.getOldItem op))))
       Oplog$Kind/DIFF
       (let [target (if root? data (get-in-tree data p))
             leaf   (if (instance? DataItem target) (.getData ^DataItem target) target)

@@ -117,6 +117,39 @@
     (let [org (unwrapped (.apply (.inverse (wrap ops)) (item nxt)))]
       (is (identical? iv (get org "leaf"))))))
 
+(deftest instance-op-payloads-are-unwrapped-back-into-the-value-tree
+  (testing "Oplog 的 INSTANCE 载荷是 path 根那层的封闭表示，应用后值树里必须是裸实例"
+    (let [obj  (Object.)
+          inst (DataItem/instance obj)
+          base (item {"keep" 1})
+          dd   (wrap [(Oplog/insert ["canvas"] inst)])
+          out  (.apply dd base)
+          nxt  (unwrapped out)]
+      (is (instance? DataItem out) "apply-ops 出口仍返回顶层 DataItem")
+      (is (identical? obj (get nxt "canvas"))
+          "INSTANCE 载荷拆一层，裸实例叶子原样共享，不把壳带进值树")
+      (is (not (instance? DataItem (get nxt "canvas"))))
+      (is (= {"keep" 1 "canvas" obj} nxt))
+      (is (= {"keep" 1} (unwrapped (.apply (.inverse dd) out)))))
+  (testing "REPLACE 与 DELETE 撤销同样把 INSTANCE 载荷还原成裸叶子"
+    (let [o (Object.), n (Object.)
+          base (item {"leaf" o})
+          dd (wrap [(Oplog/replace ["leaf"] (DataItem/instance o)
+                                   (DataItem/instance n))])
+          out (.apply dd base)
+          nxt (unwrapped out)]
+      (is (identical? n (get nxt "leaf")))
+      (is (not (instance? DataItem (get nxt "leaf"))))
+      (is (identical? o (get (unwrapped (.apply (.inverse dd) out)) "leaf"))))
+    (let [o (Object.)
+          base (item {"leaf" o "other" 2})
+          dd (wrap [(Oplog/delete ["leaf"] (DataItem/instance o))])
+          out (.apply dd base)
+          back (unwrapped (.apply (.inverse dd) out))]
+      (is (nil? (get (unwrapped out) "leaf")))
+      (is (identical? o (get back "leaf")) "DELETE 反向放回 oldItem，同样裸")
+      (is (not (instance? DataItem (get back "leaf"))))))))
+
 (deftest deep-first-ordering-is-structural-not-input-order
   (testing "浅层 INSERT 先于深层 INSERT，否则浅层会覆盖已建内容"
     (let [ops [(Oplog/insert ["a" "b"] (item 2))

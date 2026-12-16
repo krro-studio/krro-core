@@ -1,6 +1,7 @@
 package top.kzre.krro.core.data;
 
 import top.kzre.krro.core.util.Result;
+import top.kzre.krro.core.data.DBTestSupport.Owned;
 
 import clojure.lang.Keyword;
 import org.junit.jupiter.api.AfterEach;
@@ -16,7 +17,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static top.kzre.krro.core.data.DBTestSupport.*;
@@ -32,9 +32,11 @@ import static top.kzre.krro.core.data.DBTestSupport.*;
  * CAS 差集释放、close 全量归还，四者在同一条真实提交流里是否恰好凑成
  * 「归零一次、不早放、不复活、不泄漏」。
  *
- * <p>凭据用一个 {@link AbstractDataOwnship} 子类，载荷经
- * {@code DataItem.instance(o)} 放进值树——这是约定里「用户自己装进容器注册」
- * 的形态，桩的 diffAt / applyOps 会把它原样带进 Oplog 顶层载荷。
+ * <p>凭据用夹具的 {@link Owned}（{@link AbstractDataOwnship}
+ * 子类），作为<b>裸实例叶子</b>放进值树；它已注册进夹具的
+ * {@code DataTypeRegistry}，{@code DataItem.wrap} 才把它包成
+ * {@code DataKind#INSTANCE} 的 Oplog 顶层载荷，应用时再拆回裸叶子。
+ * 值树子项不出现 {@code DataItem}，这是约定形态。
  *
  * <p>纯 Java 夹具，不加载 Clojure 求值内核（见 {@link DBTestSupport#install()}）。
  */
@@ -60,14 +62,6 @@ class DBOwnershipFlowTest {
         assertEquals(0, Databases.activeFlyweightCount(), "用例结束后不应残留 Flyweight");
     }
 
-    /** 非托管资源的替身：onRelease 次数就是「释放是否恰好一次」的判据。 */
-    private static final class Owned extends AbstractDataOwnship {
-        final AtomicInteger freed = new AtomicInteger();
-        @Override protected void onRelease() { freed.incrementAndGet(); }
-    }
-
-    private static DataItem inst(Owned o) { return DataItem.instance(o); }
-
     /**
      * 正常提交链：1 → shared 2 → manager 归还 1 → CAS 差集释放 1→0。
      * 重点验 shared() 必须在 CAS 前，否则差集释放会先归零、再被交接复活。
@@ -76,7 +70,7 @@ class DBOwnershipFlowTest {
         DBSession s = open();
         Owned o = new Owned();
 
-        Result<DBUpdateResult> r1 = s.commit(map("x", inst(o)));
+        Result<DBUpdateResult> r1 = s.commit(map("x", o));
         assertTrue(r1.isSuccess());
         assertFalse(o.isReleased(), "manager 归还后 session 仍持有");
         assertEquals(0, o.freed.get(), "只交接不释放");
@@ -92,7 +86,7 @@ class DBOwnershipFlowTest {
     @Test void identicalCredentialInSeveralPathsIsSharedAndReleasedOnce() {
         DBSession s = open();
         Owned o = new Owned();
-        DataItem leaf = inst(o);
+        Owned leaf = o;
 
         assertTrue(s.commit(map("a", leaf, "b", leaf)).isSuccess());
         assertFalse(o.isReleased());
@@ -113,7 +107,7 @@ class DBOwnershipFlowTest {
         Owned o = new Owned();
 
         st.failCommit = true;
-        assertTrue(s.commit(map("x", inst(o))).isSuccess(), "内存态照旧领先权威盘");
+        assertTrue(s.commit(map("x", o)).isSuccess(), "内存态照旧领先权威盘");
         assertFalse(o.isReleased(), "finally 归还的只是 manager 那份");
         assertEquals(0, o.freed.get());
 
@@ -135,7 +129,7 @@ class DBOwnershipFlowTest {
         DBSession s = open();
         Owned o = new Owned();
 
-        assertTrue(s.commit(map("x", inst(o))).isSuccess());
+        assertTrue(s.commit(map("x", o)).isSuccess());
         assertFalse(o.isReleased());
         assertEquals(0, o.freed.get());
 
@@ -165,7 +159,7 @@ class DBOwnershipFlowTest {
                     DBSnapshotPointer base = s.state().getPointer();
                     start.await();
                     Result<DBUpdateResult> r = s.commit(base,
-                            map("k", (long) n, "x", inst(o)), DBLogMeta.empty());
+                            map("k", (long) n, "x", o), DBLogMeta.empty());
                     return r.isSuccess() ? 1 : 0;
                 }));
             }

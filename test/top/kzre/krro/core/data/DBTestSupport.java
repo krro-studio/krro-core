@@ -11,6 +11,10 @@ import clojure.lang.PersistentArrayMap;
 import clojure.lang.PersistentVector;
 import clojure.lang.RT;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -40,8 +44,41 @@ final class DBTestSupport {
 
     private DBTestSupport() {}
 
+    /**
+     * 非托管资源替身：{@code onRelease} 次数就是「释放是否恰好一次」的判据。
+     * 它实现 {@link IDataOwnship}，作为<b>裸实例叶子</b>放进值树；命中
+     * {@link #TYPES} 的注册集后，{@code DataItem.wrap} 才能把它包成
+     * {@code DataKind#INSTANCE} 的 Oplog 顶层载荷。
+     */
+    static final class Owned extends AbstractDataOwnship {
+        final AtomicInteger freed = new AtomicInteger();
+        @Override protected void onRelease() { freed.incrementAndGet(); }
+    }
+
+    /** JUnit 履约桩不测序列化，只给注册表提供 typeKey / typeClass / diff。 */
+    private static final class OwnedDataType implements IDataType<Owned> {
+        @Override public Keyword typeKey() { return Keyword.intern("junit.owned"); }
+        @Override public Class<Owned> typeClass() { return Owned.class; }
+        @Override public void writeInstance(OutputStream out, Owned inst) throws IOException {
+            throw new UnsupportedOperationException("JUnit 桩不写盘");
+        }
+        @Override public Owned readInstance(InputStream in) throws IOException {
+            throw new UnsupportedOperationException("JUnit 桩不读盘");
+        }
+        @Override public void writeDiff(OutputStream out, DataDiff<Owned> diff) throws IOException {
+            throw new UnsupportedOperationException("JUnit 桩不写盘");
+        }
+        @Override public DataDiff<Owned> readDiff(InputStream in) throws IOException {
+            throw new UnsupportedOperationException("JUnit 桩不读盘");
+        }
+        @Override public DataDiff<Owned> diff(Owned old, Owned next) {
+            return DataDiff.empty();       // 对象身份不同但 JUnit 桩只走 REPLACE
+        }
+    }
+
+    /** 注册 {@link Owned}：裸注册实例必须命中 typeFor 才允许包成 INSTANCE 载荷。 */
     static final DataTypeRegistry TYPES =
-            new DataTypeRegistry(Collections.emptyList());
+            new DataTypeRegistry(Collections.<IDataType<?>>singletonList(new OwnedDataType()));
     private static final CheckpointId CP0 = new CheckpointId(0L);
     private static volatile boolean installed;
     private static final AtomicInteger SEQ = new AtomicInteger();
@@ -162,11 +199,16 @@ final class DBTestSupport {
             @Override public DataItemDiff inverse() { return new Diff(ops, !fwd); }
         }
 
-        /** 顶层壳只拆一层；INSTANCE 叶子保留 DataItem 形态。 */
+        /** 输入归一：顶层壳只拆一层；INSTANCE 形态保留 DataItem。 */
         static Object rootValue(Object v) {
             if (!(v instanceof DataItem)) return v;
             DataItem it = (DataItem) v;
             return it.getKind() == DataKind.INSTANCE ? it : it.getData();
+        }
+
+        /** op 载荷写回值树用：一律拆一层，INSTANCE 载荷还原成裸实例叶子。 */
+        static Object leafValue(Object v) {
+            return v instanceof DataItem ? ((DataItem) v).getData() : v;
         }
 
         static void diffAt(DataTypeRegistry types, List<Object> path,
@@ -232,14 +274,14 @@ final class DBTestSupport {
             List<Object> p = new ArrayList<>(op.getPath());
             switch (op.getKind()) {
                 case INSERT:
-                    return fwd ? setAt(tree, p, rootValue(op.getNewItem()))
+                    return fwd ? setAt(tree, p, leafValue(op.getNewItem()))
                             : dissocAt(tree, p);
                 case DELETE:
                     return fwd ? dissocAt(tree, p)
-                            : setAt(tree, p, rootValue(op.getOldItem()));
+                            : setAt(tree, p, leafValue(op.getOldItem()));
                 case REPLACE:
                     return setAt(tree, p,
-                            rootValue(fwd ? op.getNewItem() : op.getOldItem()));
+                            leafValue(fwd ? op.getNewItem() : op.getOldItem()));
                 default:
                     throw new IllegalStateException("JUnit 桩不产生 DIFF op");
             }
