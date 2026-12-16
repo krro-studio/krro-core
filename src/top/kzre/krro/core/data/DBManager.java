@@ -153,7 +153,11 @@ public interface DBManager {
     // {@link DBCompactResult}，不一种形态一个类；成功时 getLog() 返回
     // {@link DBLog.Kind#COMPACT} 日志。
     //
-    // <p><b>共同规则（九个方法都必须保证）</b>：
+    // <p><b>共同规则（九个方法都必须保证）</b>：下面这组只约束本节
+    // 1..9 形态；<b>九形态之后的溯源边管理
+    // ({@link #detachCheckpointOrigin}) 不在此列</b>——它不丢弃 / 清理任何
+    // 节点，只切换 CHECKPOINT 与溯源 COMMIT 的关联，不受规则 1 / 2 的
+    // 保护拒绝约束。
     // <ol>
     //   <li><b>除非特别说明，否则整理方法不会影响 HEAD 指针所在的
     //       CHECKPOINT，以及其所有的子分支</b>。「特别说明」的例外只有
@@ -302,6 +306,44 @@ public interface DBManager {
      * 错误信息返回，不执行清理。
      */
     Result<DBCompactResult> discardCheckpointCommits(
+            Keyword dbid, DBSnapshotPointer checkpoint);
+
+    // ───────────────── 溯源边管理（独立于九个压缩形态，不进 1..9 序号） ─────────────────
+
+    /**
+     * <b>手动切断某个 CHECKPOINT 与 origin 的关联</b>：清空该 CHECKPOINT 的
+     * {@link CheckpointId#getOrigin()} 溯源边，使它成为无来源的<b>根</b>
+     * CHECKPOINT。只重写这一份基线的溯源字段，<b>基线数据、sha、节点位置
+     * 都不变，不删任何 COMMIT / CHECKPOINT、不改 HEAD</b>；因为身份只认
+     * {@code idNumber}，已有指针继续有效。
+     *
+     * <p><b>代价（显式、可判定的能力削减）</b>：origin 是 CHECKPOINT 之间
+     * 唯一的溯源边，基线位置的父位置借它跨到父 CHECKPOINT。清空后<b>无法
+     * 通过该 CHECKPOINT 往前回退到更早基线，跨 CHECKPOINT 的 undo 从这里
+     * 断掉</b>；树林在此分离，但权威态数据不受影响。
+     *
+     * <p><b>收益</b>：切断后旧基线的 original COMMIT 不再可观测，正是
+     * {@link DBSession#setAutoPrune} 契约里「HEAD 所在 CHECKPOINT 的
+     * original COMMIT 失效」的触发条件，于是中间 COMMIT 得以逐渐自动合并到
+     * CHECKPOINT（CHECKPOINT 向前移动），占用回到合理范围。<b>从该
+     * CHECKPOINT 衍生出去的 CHECKPOINT 仍带各自的 origin</b>，仍是线性链的
+     * 一段，自动清理照常生效。
+     *
+     * <p><b>边界</b>：本方法<b>不在共同规则 1 / 2 的保护范围内</b>。共同规则
+     * 保护的是 HEAD 所在 CHECKPOINT 及其子分支不被丢弃 / 清理动作影响，而本
+     * 方法处理的是<b>CHECKPOINT 与溯源 COMMIT 的关联</b>：只切换一份基线的
+     * origin 溯源边，不删任何 COMMIT / CHECKPOINT、不改 HEAD。因此落在
+     * <b>HEAD 所在 CHECKPOINT 同样合法</b>——它的溯源被切换成根，而 HEAD
+     * 本身依旧可以从该 CHECKPOINT 基线完整恢复；落在 HEAD 溯源链上的更早
+     * CHECKPOINT 也不拒绝，不携带 {@link DBHeadCheckpointProtectedException}。
+     * 唯一失败情形是 CHECKPOINT 不存在（普通 error）。根 CHECKPOINT
+     * （origin 已为 null）幂等成功、prunedCount 为 0。
+     *
+     * <p>这是改历史图结构的整理动作，成功时与九个压缩形态共用唯一
+     * {@link DBCompactResult} 并写 {@link DBLog.Kind#COMPACT} 日志；不并入
+     * 1..9 的基元 / 遍历分类。
+     */
+    Result<DBCompactResult> detachCheckpointOrigin(
             Keyword dbid, DBSnapshotPointer checkpoint);
 
     /**

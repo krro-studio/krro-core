@@ -88,13 +88,6 @@ final class DBSessionImpl implements DBSession {
     @Override public boolean isAutoPrune() { return flyweight.isAutoPrune(); }
     @Override public void setCacheLinearDiff(boolean b) { flyweight.setCacheLinearDiff(b); }
     @Override public boolean isCacheLinearDiff() { return flyweight.isCacheLinearDiff(); }
-    @Override public void setClearCommitOnCheckpoint(boolean b) {
-        flyweight.setClearCommitOnCheckpoint(b);
-    }
-    @Override public boolean isClearCommitOnCheckpoint() {
-        return flyweight.isClearCommitOnCheckpoint();
-    }
-
     /** 幂等：已释放的 Flyweight 不能再入队排空任务，重复 close 直接返回。 */
     @Override public void close() {
         if (!closed.compareAndSet(false, true)) return;
@@ -124,7 +117,7 @@ final class DBSessionImpl implements DBSession {
         DataItemDiff fwd = forwardIsApply ? d : d.inverse();
         DataItemDiff bwd = forwardIsApply ? d.inverse() : d;
         // 复合 diff 携带 ops 里两类凭据：缓存淘汰时一次归还，不按出现次数重复
-        return DataDiff.create(fwd, bwd,
+        return DataDiff.create(fwd::apply, bwd::apply,
                 DataOwnship.credentialsOf(fwd.getOps()));
     }
 
@@ -165,7 +158,7 @@ final class DBSessionImpl implements DBSession {
     private void maybeAutoPrune(DBSnapshotPointer newPointer) {
         if (!flyweight.isAutoPrune()) return;
         int size = flyweight.getMaxDiffCacheSize();
-        int threshold = Math.max(size, 1);      // 近似目标，非契约
+        int threshold = size < 1 ? 1 : size;      // 近似目标，非契约
         if (flyweight.pruneFrom() == null) flyweight.setPruneFrom(newPointer);
         if (flyweight.noteCommitForPrune() < threshold) return;
         final DBSnapshotPointer from = flyweight.pruneFrom();
@@ -447,14 +440,6 @@ final class DBSessionImpl implements DBSession {
         // 结论缓存作为历史事实保留。
         flyweight.pathVerdicts().reset(upgraded);
 
-        // checkpoint 已把 HEAD 移到新 CHECKPOINT，旧 CHECKPOINT 不再受共同
-        // 规则 1 保护：按配置清掉旧段全部 COMMIT（含发散出去的旁支），
-        // 内存态仍原样保留（"内存还是保留"）。
-        if (flyweight.isClearCommitOnCheckpoint()) {
-            final DBSnapshotPointer oldCheckpoint =
-                    DBSnapshotPointer.memoryCheckpoint(p.getCheckpoint());
-            manager().discardCheckpointCommits(getId(), oldCheckpoint);
-        }
         return r;
     }
 
@@ -547,5 +532,13 @@ final class DBSessionImpl implements DBSession {
     @Override
     public Result<DBCompactResult> discardCheckpointCommits(DBSnapshotPointer checkpoint) {
         return manager().discardCheckpointCommits(getId(), checkpoint);
+    }
+
+    @Override
+    public Result<DBCompactResult> detachCheckpointOrigin(DBSnapshotPointer checkpoint) {
+        Result<DBCompactResult> r = manager().detachCheckpointOrigin(getId(), checkpoint);
+        // 不改 HEAD / 不删节点，刷新是空操作；保持与其它整理形态同一入口。
+        if (r.isSuccess()) refreshIfHeadMoved(r.getValue().get().getHead());
+        return r;
     }
 }

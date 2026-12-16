@@ -67,7 +67,6 @@ public final class DBFlyweight {
     private volatile int maxDiffCacheSize = 100;
     private volatile boolean autoPrune = true;
     private volatile boolean cacheLinearDiff = true;
-    private volatile boolean clearCommitOnCheckpoint = false;
 
     /** 自动清理窗口起点与近似计数：内部启发式状态，不是契约、不做严格一致。 */
     private volatile DBSnapshotPointer pruneFrom;
@@ -164,8 +163,6 @@ public final class DBFlyweight {
     void setAutoPrune(boolean b) { this.autoPrune = b; }
     boolean isCacheLinearDiff() { return cacheLinearDiff; }
     void setCacheLinearDiff(boolean b) { this.cacheLinearDiff = b; }
-    boolean isClearCommitOnCheckpoint() { return clearCommitOnCheckpoint; }
-    void setClearCommitOnCheckpoint(boolean b) { this.clearCommitOnCheckpoint = b; }
 
     // ─────────────── 自动清理窗口：内部启发式，不进对外契约 ───────────────
 

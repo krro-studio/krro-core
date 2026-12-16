@@ -47,7 +47,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * 是<b>包内装配入口，不对外暴露</b>——让用户拿到存储层句柄是危险的，
  * 绕过 Session 直接改权威链既丢内存态一致性、也丢所有权交接。
  * 用户只能通过 {@link #createSession(Keyword)} 操作，历史整理由 Session
- * 的四对配置（autoPrune / clearCommitOnCheckpoint 等）与 jump / checkpoint
+ * 的三对配置（autoPrune 等）与 jump / checkpoint
  * 驱动。Session 是固定实现，不引入依赖注入、服务查找或工厂策略化。
  *
  * <p><b>DBManager 安装</b>：{@link #install(DBManager)} 显式注入，

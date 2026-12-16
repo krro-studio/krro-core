@@ -36,7 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * 值树一律用 Clojure 持久化容器构造（{@link RT#map} /
  * {@link PersistentArrayMap#EMPTY}）。{@link JavaDiffSpec} 只把 ops 交给夹具
  * 的 {@link JavaDiffKernel} 应用；{@link FakeDBManager} 是 {@link DBManager}
- * 18 个方法的一份内存履约实现。桩只服务于 Java 契约测试（Session /
+ * 19 个方法的一份内存履约实现。桩只服务于 Java 契约测试（Session /
  * Flyweight / 结果类），Clojure 内核逻辑由 {@code data_test} /
  * {@code data_kernel_test} 测，不在 JUnit 里测。
  */
@@ -408,7 +408,7 @@ final class DBTestSupport {
         }
     }
 
-    /** 18 个方法的一份内存履约；所有计数线程安全，供并发/压力测试断言。 */
+    /** 19 个方法的一份内存履约；所有计数线程安全，供并发/压力测试断言。 */
     static final class FakeDBManager implements DBManager {
         final ConcurrentHashMap<Keyword, St> states = new ConcurrentHashMap<>();
 
@@ -558,6 +558,8 @@ final class DBTestSupport {
         @Override public Result<DBCompactResult> moveCheckpoint(
                 Keyword id, DBSnapshotPointer checkpoint, long offset) { return compact(id); }
         @Override public Result<DBCompactResult> discardCheckpointCommits(
+                Keyword id, DBSnapshotPointer checkpoint) { return compact(id); }
+        @Override public Result<DBCompactResult> detachCheckpointOrigin(
                 Keyword id, DBSnapshotPointer checkpoint) { return compact(id); }
 
         @Override public Result<DBHistoryResult> history(Keyword id) {

@@ -175,7 +175,7 @@
     (let [ms (.getDeclaredMethods (clojure.lang.RT/classForName
                                     "top.kzre.krro.core.data.DBManager"))
           names (set (map #(.getName %) ms))]
-      (is (= 18 (count ms)))
+      (is (= 19 (count ms)))
       (is (contains? names "pathStats"))
       (is (not (contains? names "prune")) "不存在单一 spec 的 prune 方法")
       (doseq [n ["discardCheckpointSubtree" "mergeCommits" "moveCheckpoint"
@@ -320,7 +320,7 @@
                                "top.kzre.krro.core.data.DBManager"))))]
       (is (= 3 (count (.getParameterTypes m))))
       (is (= DBLogMeta (last (.getParameterTypes m))))))
-  (testing "可配置化：四对 getter/setter 直接在 DBSession 上"
+  (testing "可配置化：三对 getter/setter 直接在 DBSession 上"
     (let [ms (.getDeclaredMethods DBSession)
           by-name (into {} (map (fn [m] [(.getName m) m]) ms))]
       (doseq [[n ret params] [["getMaxDiffCacheSize" Integer/TYPE []]
@@ -328,9 +328,7 @@
                               ["isAutoPrune" Boolean/TYPE []]
                               ["setAutoPrune" Void/TYPE [Boolean/TYPE]]
                               ["isCacheLinearDiff" Boolean/TYPE []]
-                              ["setCacheLinearDiff" Void/TYPE [Boolean/TYPE]]
-                              ["isClearCommitOnCheckpoint" Boolean/TYPE []]
-                              ["setClearCommitOnCheckpoint" Void/TYPE [Boolean/TYPE]]]]
+                              ["setCacheLinearDiff" Void/TYPE [Boolean/TYPE]]]]
         (let [m (get by-name n)]
           (is (some? m))
           (is (= ret (.getReturnType m)))

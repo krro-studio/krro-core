@@ -88,10 +88,26 @@ public interface DBSession extends AutoCloseable {
     int getMaxDiffCacheSize();
 
     /**
-     * 是否自动清理历史。开启后 DBManager 的 diff 会被清理到
-     * {@link #getMaxDiffCacheSize()} 附近，<b>不保证严格一致，仅仅保证大概
-     * 差不多</b>；只处理 HEAD 所在 CHECKPOINT 下属的 COMMIT，不管其他
-     * CHECKPOINT 的 COMMIT。默认 true。
+     * <b>是否自动清理历史，默认 true</b>。与「线性历史」
+     * ({@link #setCacheLinearDiff}，默认 true) 一起构成默认配置：
+     * <b>线性历史 + 自动清理</b>，保证 CHECKPOINT 持续向前推进、占用维持
+     * 在合理范围，<b>磁盘空间不会无限增长</b>。
+     *
+     * <p><b>触发与推进</b>：当前 HEAD 所在 CHECKPOINT 的 original COMMIT
+     * 失效时（中间 COMMIT 被融并、原指针不再可观测），其下的中间 COMMIT
+     * 会<b>逐渐自动合并到 CHECKPOINT</b>——概念上即 CHECKPOINT 沿 COMMIT
+     * 方向向前移动：基线吸收掉这段变换，旧基线到新基线之间不再需要逐条
+     * COMMIT 才能重建。
+     *
+     * <p><b>停止条件</b>：CHECKPOINT 存在分支时<b>无法自动前进</b>（前移会
+     * 把旁支切走），与共同规则 1 保护 HEAD 所在 CHECKPOINT 及其所有子分支
+     * 一致；只处理 HEAD 所在 CHECKPOINT 下属的 COMMIT，不管其他
+     * CHECKPOINT 的 COMMIT。
+     *
+     * <p><b>默认组合的保证</b>：历史保持线性（无分叉）且本开关开启时，
+     * CHECKPOINT 总是会向前前进，占用总是在合理范围。清理以
+     * {@link #getMaxDiffCacheSize()} 为<b>近似目标</b>，<b>不保证严格一致，
+     * 仅仅保证大概差不多</b>；阈值与触发时机是内部启发式，不是契约。
      */
     void setAutoPrune(boolean autoPrune);
     boolean isAutoPrune();
@@ -103,24 +119,6 @@ public interface DBSession extends AutoCloseable {
      */
     void setCacheLinearDiff(boolean linearHistory);
     boolean isCacheLinearDiff();
-
-    /**
-     * 建立 Checkpoint 时是否自动清理掉和上一个 Checkpoint 间的 COMMIT
-     * （磁盘），内存还是保留。
-     *
-     * <p>清理范围是<b>旧 CHECKPOINT 到新 CHECKPOINT 中间的所有 COMMIT，
-     * 包括从旧 CHECKPOINT 上发散出去的其他分支</b>，即基元 1 的
-     * {@code discardCheckpointCommits} 语义（基元 9：保留旧 CHECKPOINT
-     * 节点、清掉它派生的全部 COMMIT 与旁支）。此时 HEAD 已由
-     * {@link #checkpoint} 移到新 CHECKPOINT，旧 CHECKPOINT 不再受
-     * 共同规则 1 保护，故不冲突。
-     *
-     * <p>内存里仍可能持有指向已回收节点的 diff：这类 diff 只在本
-     * Flyweight 生命周期内可用于 {@link #jump} 的持有-diff 路由，
-     * 不保证还能从 DBManager 重新解析。默认 false（破坏性磁盘回收默认关）。
-     */
-    void setClearCommitOnCheckpoint(boolean clearCommitOnCheckpoint);
-    boolean isClearCommitOnCheckpoint();
 
     // ─────────────────────── 操作 ───────────────────────
 
@@ -281,6 +279,19 @@ public interface DBSession extends AutoCloseable {
     Result<DBCompactResult> mergeCommits(DBSnapshotPointer from, DBSnapshotPointer to);
     Result<DBCompactResult> moveCheckpoint(DBSnapshotPointer checkpoint, long offset);
     Result<DBCompactResult> discardCheckpointCommits(DBSnapshotPointer checkpoint);
+
+    /**
+     * <b>手动切断某个 CHECKPOINT 与 origin 的关联</b>（代理
+     * {@link DBManager#detachCheckpointOrigin}）。清空溯源边后，该 CHECKPOINT
+     * 成为根：<b>无法通过它往前回退到更早基线，跨 CHECKPOINT 的 undo 从
+     * 这里断掉</b>；换来的是 {@link #setAutoPrune} 契约里「original COMMIT
+     * 失效 → CHECKPOINT 向前移动」被自动触发，从它衍生的 CHECKPOINT 仍能
+     * 自动清理。不改 HEAD、不删节点，成功时按结果的 {@code getHead()} 刷新
+     * （head 不变即空操作）。<b>不在共同规则 1 / 2 的保护范围内</b>：落在
+     * HEAD 所在 CHECKPOINT 同样合法，HEAD 依旧可从该基线恢复。这是用户主动
+     * 的破坏性整理，不是配置项。
+     */
+    Result<DBCompactResult> detachCheckpointOrigin(DBSnapshotPointer checkpoint);
 
     /** 释放本实例对 Flyweight 的占用，幂等；内部排空刷盘队列，不向外抛异常。 */
     @Override void close();

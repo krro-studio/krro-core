@@ -26,7 +26,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  *
  * <p><b>窗口 = CHECKPOINT 内的历史，只是内存记账</b>：锚点
  * {@code anchor} 是当前 CHECKPOINT 的基线节点位置；从锚点到 HEAD 的
- * commit 链由 {@code steps} 按 parent 指针串起来，因此天然支持 AOF 逼出来
+ * commit 链由 {@code steps} 按 parent 指针串起来，因此天然支持 提交记录 逼出来
  * 的分叉（不是线性列表）。能记忆的就判定，记忆不到的
  * （观测点在锚点之前、跨 CHECKPOINT、节点不在窗口内、链断）
  * 一律 {@link DBPathStatus#UNKNOWN}，<b>不退化为向 DBManager 查盘</b>——
@@ -46,7 +46,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  *
  * <p><b>不需要失效协议</b>：结论缓存的 key 含观测点与 HEAD 的节点位置，
  * HEAD 一换 key 就不同；窗口记账是 append-only 的<b>关于演化的历史事实</b>，
- * 不是关于当前存储结构的索引，所以自动压缩、{@code clearCommitOnCheckpoint}
+ * 不是关于当前存储结构的索引，所以自动压缩、溯源边切断等整理动作
  * 都不清空它——基元 7 融并保证合成 DataDiff 与原序列等价（数据不变），
  * 已记下的路径变化依然成立。只有 {@link #reset}（新 CHECKPOINT 起点）
  * 才清空窗口记账；结论缓存作为历史事实保留。
@@ -194,7 +194,7 @@ public final class DBPathVerdictCache {
      * 双向前缀相交：{@code path} 与某 op 路径在较短长度内逐元素相等即算
      * 触及，覆盖「读了整棵子树」与「祖先被整体替换/删除」；兄弟分支不相交。
      * 元素整数归一 long、浮点归一 double，与封闭标量 tag（Long / Double）
-     * 一致，避免调用方写 {@code 0} 而 AOF 读回 {@code 0L} 时误判不相交。
+     * 一致，避免调用方写 {@code 0} 而 盘上读回 {@code 0L} 时误判不相交。
      */
     public static boolean intersects(List<Object> p, List<Object> d) {
         if (p == null || d == null) return false;
