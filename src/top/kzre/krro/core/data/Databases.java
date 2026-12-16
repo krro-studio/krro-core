@@ -1,5 +1,7 @@
 package top.kzre.krro.core.data;
 
+import top.kzre.krro.core.util.Result;
+
 import clojure.lang.Keyword;
 import clojure.lang.RT;
 import clojure.lang.Var;
@@ -21,27 +23,35 @@ import java.util.concurrent.atomic.AtomicReference;
  * <p>稳定约定全部集中在本类与同包的封闭 Java 类型集；krro-platform 只负责
  * 注入实现。Clojure 功能插件对插件化架构无感，只经
  * {@link #createSession(Keyword)} 拿到 {@link DBSession}：它知道如何获取
- * Database、往哪里提交 Database，参数只传 id。需要手动操作权威层时用
- * {@link #get()}。
+ * Database、往哪里提交 Database，参数只传 id。<b>用户唯一入口就是
+ * createSession，必须总是通过 Session 操作</b>，没有第二条通路。
  *
  * <p><b>求值内核在 Clojure 侧</b>：值树容器一律是 Clojure 持久化容器，
  * {@code top.kzre.krro.core.data} 这个 ns 承担 {@code diff-at} 求值、
  * {@code apply-ops} 应用与 path 根包装，实现方直接用 {@code assoc} /
  * {@code get-in} 这一类原生操作，不做任何 Java 集合 ↔ Clojure 容器的适配。
- * 本类按 Clojure 编译产物的惯例，只<b>静态取三个 RT Var</b>
- * （{@code db-diff-spec} / {@code wrap-data-item-diff} /
- * {@code ->data-item}）并直接 invoke；<b>不加载命名空间、不 deref、不缓存
- * 根绑定</b>——ns 由调用方自己加载，Var 自身是 IFn，invoke 时按 Clojure
- * 语义取当前绑定。装配层仍只需 {@link #install(DBManager)} 一项。
+ * 本类按 Clojure 编译产物的惯例，只<b>静态取两个 RT Var</b>
+ * （{@code db-diff-spec} / {@code wrap-data-item-diff}）并直接 invoke；
+ * <b>不加载命名空间、不 deref、不缓存根绑定</b>——ns 由调用方自己加载，
+ * Var 自身是 IFn，invoke 时按 Clojure 语义取当前绑定。path 根的顶层包装
+ * 与标量判据由封闭值类 {@link DataItem#wrap(DataTypeRegistry, Object)} /
+ * {@link DataItem#isValidScalar(Object)} 提供，不属门面职责。装配层仍只需
+ * {@link #install(DBManager)} 一项。
  *
- * <p><b>显式 install 只有 DBManager 一项，且 {@link #get()} 公开</b>：
- * DBManager 本身就是可对外使用的契约，{@link DBSession} 只是方便 API；
- * 手动整理历史是合法用法。Session 是固定实现，需要的只是
- * 可配置化（见 {@link DBSession} 上四对 getter/setter），不引入依赖注入、
- * 服务查找或工厂策略化那套复杂度。
+ * <p><b>装配期唯一例外</b>：{@link #define(DBSpec)} 是登记定义的入口，
+ * 它不改权威链、不改历史，因此不需要经 Session；其余一切用户操作都经
+ * {@link #createSession(Keyword)} 拿到的 {@link DBSession} 全权代理。
+ *
+ * <p><b>运行时权威是 Session 内存态，DBManager 只是存储层</b>：
+ * 显式装配只有 {@link #install(DBManager)} 一项；取实例的 {@code get()}
+ * 是<b>包内装配入口，不对外暴露</b>——让用户拿到存储层句柄是危险的，
+ * 绕过 Session 直接改权威链既丢内存态一致性、也丢所有权交接。
+ * 用户只能通过 {@link #createSession(Keyword)} 操作，历史整理由 Session
+ * 的四对配置（autoPrune / clearCommitOnCheckpoint 等）与 jump / checkpoint
+ * 驱动。Session 是固定实现，不引入依赖注入、服务查找或工厂策略化。
  *
  * <p><b>DBManager 安装</b>：{@link #install(DBManager)} 显式注入，
- * {@link #get()} 先看缓存、没有才走 SPI 回退（SPI 只是完整性保证，
+ * 包内 {@code get()} 先看缓存、没有才走 SPI 回退（SPI 只是完整性保证，
  * 装配层实际一律走显式 install）；两者都用
  * {@link AtomicReference#compareAndSet} 保证只写入一次，且并发下所有调用方
  * 拿到同一个实例。SPI 由 krro-platform 提供
@@ -116,8 +126,6 @@ public final class Databases {
         return (DatabaseDiffSpec) DB_DIFF_SPEC.invoke();
     }
 
-
-
     /**
      * <b>{@link DatabaseDiff} 的唯一暴露点</b>：创建「数据库根 DataItem」
      * 的变换；不返回 ops、不返回裸数据。
@@ -183,20 +191,36 @@ public final class Databases {
     }
 
     /**
-     * <b>对外取 DBManager 的唯一入口</b>：先查缓存，没有才从 SPI 查找并 CAS
+     * <b>包内装配入口，不对外暴露</b>：先查缓存，没有才从 SPI 查找并 CAS
      * 写入；CAS 输给别的线程时返回已写入的那个，保证「原子性只写入一次」
      * 且全局一致。
      *
-     * <p><b>DBManager 本身是 OK 的契约</b>：{@link DBSession} 是方便 API，
-     * 不排他。用户想手动做历史整理（直接调压缩方法组的基元与遍历便利）、
-     * 直接查权威态或移动 HEAD 时，从本方法取到 DBManager 即可，与本层
-     * 的 Session 并不矛盾；只是 Session 替大多数场景承担了内存态与异步
-     * 刷盘的一致性。
+     * <p><b>为什么要藏起来</b>：{@link DBManager} 是<b>存储层</b>，不是
+     * 运行时权威。运行时的权威态在 {@link DBSession} 的共享内存态里，
+     * DBManager 只负责归档与重放——它的异步消费失败在存储层之外
+     * <b>没有人可以恢复</b>，而 Session 才有「重新提交 / 重试 / 换条路」的选择权，
+     * 所以异步放在 {@code DBManager} 一侧最不影响系统、也最不该让用户直接
+     * 碰。用户若拿到 manager 直接写，内存态、乐观锁窗口、所有权
+     * {@code shared()/release()} 交接全被绕开。
      *
-     * <p>显式 {@link #install(DBManager)} 与 SPI 回退都汇到这里，装配层
-     * 与手动整理方看到的是同一个实例。
+     * <p>因此本方法只供 {@link #createSession(Keyword)} 与同包装配 /
+     * 测试基础设施使用；功能插件与用户代码一律经 Session。显式
+     * {@link #install(DBManager)} 与 SPI 回退都汇到这里。
+     *
+     * <p><b>为什么选「Session 全权代理」而不是开放后比对日志</b>：另一个
+     * 方案是让用户拿得到 manager，每次查询前比对 log，manager 的 log 少于
+     * 自己就刷新内存态（git pull 式）。它不只是日志多时性能差，而是判据
+     * 不充分且恢复动作不确定：日志长度是标量、不携带历史树林的顶点与边；
+     * 压缩会<b>缩短日志而不改历史内容</b>，反被误判为「manager 落后」；
+     * 用户绕过 Session 移动 HEAD 时长度又可能与自己相等甚至更长。要真正
+     * 确认一致只能比全量 DAG，即 O(历史) 的<b>全量日志比对</b>。而发现
+     * 「不一致」后，
+     * 若只是正常进度差，刷新内存态会丢掉尚未提交的推进；若 manager 被
+     * 用户改过 HEAD，刷新又等于承认了绕过——两种情形需要相反的动作，
+     * 比对结果区分不了。因此一致性只能由构造保证：用户拿不到句柄，
+     * 不存在需要检测的分叉。
      */
-    public static DBManager get() {
+    static DBManager get() {
         DBManager m = MANAGER.get();
         if (m != null) {
             return m;
@@ -207,6 +231,21 @@ public final class Databases {
             return found;
         }
         return MANAGER.get();
+    }
+
+    /**
+     * <b>登记一份 {@link DBSpec} 的装配期入口</b>：{@code createSession} 的
+     * 前置条件是 {@code spec(id)} 能查到定义，用户必须能定义<b>第一个</b>
+     * DBSpec；若 {@code define} 只挂在 {@link DBSession} 上就成鸡生蛋。
+     *
+     * <p><b>这是「Session 全权代理」唯一在 Session 之外的动作</b>：它纯内存
+     * 登记、不触发 IO、不改 HEAD、不改历史，因此不构成「用户绕过 Session
+     * 设置 manager 的头指针」，没有内存态与存储层分叉的风险。一经定义，
+     * 后续所有操作一律经 {@link #createSession(Keyword)}。已有 Session 也能
+     * 已有 Session 可经 {@link DBSession#define(DBSpec)} 转发到同一处。
+     */
+    public static Result<DBDefineResult> define(DBSpec spec) {
+        return get().define(Objects.requireNonNull(spec, "spec"));
     }
 
     /** 尝试从 SPI 查找 DBManager 实现；取第一个可用条目。 */
@@ -283,8 +322,8 @@ public final class Databases {
      * {@code DBSessionImpl}，不策略化）；同一 id 的多个实例经 Flyweight
      * 共享同一份内存态（当前状态 / 显式指针 / 异步刷盘连接）。
      *
-     * <p>定义由 DBManager 的 {@code spec(id)} 查询；首次取用才触发
-     * {@link #get()} 的 SPI 回退，并由 Flyweight 同步取回权威态（创建即加载）。
+     * <p>定义由存储层的 {@code spec(id)} 查询；首次取用才触发
+     * 包内装配入口的 SPI 回退，并由 Flyweight 同步取回权威态（创建即加载）。
      * Flyweight 用引用计数管理：最后一个实例
      * {@link DBSession#close()}（或被 GC 后由 phantom reaper 兜底）即释放，
      * 不永久占据内存。
@@ -298,12 +337,12 @@ public final class Databases {
     public static DBSession createSession(Keyword id) {
         Objects.requireNonNull(id, "id");
         DBManager m = get();
-        DBSpecResult sr = m.spec(id);
+        Result<DBSpecResult> sr = m.spec(id);
         if (!sr.isSuccess()) {
             throw new IllegalStateException("Databases: 查询 DBSpec 失败: " + id,
-                    sr.getError());
+                    sr.getException());
         }
-        DBSpec spec = sr.getSpec();
+        DBSpec spec = sr.getValue().get().getSpec();
         while (true) {
             DBFlyweight f = FLYWEIGHTS.get(id);
             if (f == null) {

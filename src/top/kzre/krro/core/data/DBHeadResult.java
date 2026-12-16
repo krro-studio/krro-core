@@ -1,30 +1,23 @@
 package top.kzre.krro.core.data;
 
+
 /**
- * HEAD 指针移动的专属结果：移动后的 HEAD 与本次写下的审计 {@link DBLog}（{@link DBLog.Kind#HEAD}）。
+ * <b>成功载荷的纯数据类</b>：DBHeadResult 的成功载荷字段（由 Result 容器承载）。
  *
- * <p>顶层唯一定义、{@code DB} 前缀、无泛型、不返回裸数据；构造器私有只走
- * {@code ok} / {@code fail}。失败与失效一律由本类表达，不向外抛异常，
- * 底层故障原样作 {@code error} 保留。
+ * <p>由 {@link top.kzre.krro.core.util.Result} 容器直接承载：API 返回
+ * {@code Result<DBHeadResult>}，成功态经 {@code getValue()} 取到本类实例，
+ * 失败态由 {@code getException()} 表达、载荷不可观测。<b>本类不包容器、
+ * 不转发 isSuccess / getError</b>，三态只在容器里有一份。
  */
 public final class DBHeadResult {
-    private final boolean success;
     private final DBSnapshotPointer head;
     private final DBLog log;
-    private final Throwable error;
 
-    private DBHeadResult(boolean success, DBSnapshotPointer head, DBLog log, Throwable error) {
-        this.success = success;
+    public DBHeadResult(DBSnapshotPointer head, DBLog log) {
         this.head = head;
         this.log = log;
-        this.error = error;
     }
 
-    public static DBHeadResult ok(DBSnapshotPointer head, DBLog log) { return new DBHeadResult(true, head, log, null); }
-    public static DBHeadResult fail(Throwable e) { return new DBHeadResult(false, null, null, e); }
-
-    public boolean isSuccess() { return success; }
     public DBSnapshotPointer getHead() { return head; }
     public DBLog getLog() { return log; }
-    public Throwable getError() { return error; }
 }

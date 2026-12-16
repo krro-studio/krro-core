@@ -1,24 +1,33 @@
 package top.kzre.krro.core.data;
 
+import top.kzre.krro.core.util.Result;
+
 import clojure.lang.Keyword;
 
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 同一 {@link Keyword} 的共享 Flyweight：多个 {@link DBSession} 实例共享的
- * 内存态、显式指针、以及与 DBManager 的异步刷盘连接。
+ * 内存态与显式指针，以及指向 {@link DBManager} 的同步交接连接。
+ *
+ * <p><b>线程已搬到 DBManager</b>：异步消费队列、失败状态、排空与带内消费
+ * 全部由 {@link DBManager} 实现内部承担，它是消费的终端；本层不再持有
+ * {@code ExecutorService}、不再有 {@code syncSubmit} / {@code drainAndConsume}
+ * / {@code reportSyncFailure}。Session 只做<b>同步</b>的方法调用，因此
+ * 所有权交接发生在同步线性化点，所有 gap 里都没有跨线程回调。
  *
  * <p><b>不对外暴露异步状态</b>：没有 pending 计数、没有 syncError getter、
- * 没有 awaitSync。刷盘失败由 {@link #drainAndConsume()} 在 Session 下一次
- * 需要权威语义的操作开工前排空并<b>带内消费</b>；一致性责任留在本层，
- * 不推给用户。
+ * 没有 awaitSync；一致性责任不推给用户。
+ *
+ * <p><b>所有权释放时机</b>：{@link #compareAndSet} 成功后按凭据账本差集
+ * 归还，{@link #dispose()} 时全量归还；两者覆盖 session 侧所有「diff
+ * 丢弃 / 缓存淘汰 / jump 替换」的释放点。
  *
  * <p>本身不对外暴露，由 {@link Databases#createSession(Keyword)} 按 id 取用：
  * {@code acquire()} 增活跃实例数，归零即 {@code dispose()}，注册表随即
@@ -32,7 +41,8 @@ import java.util.concurrent.atomic.AtomicReference;
  *
  * <p><b>创建即加载</b>：{@link #initialize()} 调 DBManager 的「查询当前权威
  * 状态」（内部已从 Checkpoint 应用所有 Commit），取回 {@link DataItem} 与
- * HEAD {@link DBSnapshotPointer}，构造初始共享内存态。
+ * HEAD {@link DBSnapshotPointer}，构造初始共享内存态。新 DB 尚未落盘时该查询
+ * 给出 seed 与指向初始快照基线的 HEAD，故创建 Session 不会因此失败。
  */
 public final class DBFlyweight {
 
@@ -44,8 +54,6 @@ public final class DBFlyweight {
 
     private final AtomicReference<DBMemoryState> state;
     private final AtomicInteger refCount = new AtomicInteger();
-    private final ExecutorService sync = Executors.newSingleThreadExecutor();
-    private volatile Throwable syncFailure;
 
     /**
      * 路径失效判据的独立缓存：<b>不与 {@link DBMemoryState#getTransitions()}
@@ -69,36 +77,47 @@ public final class DBFlyweight {
         this.manager = manager;
         this.spec = spec;
         this.id = spec.getId();
-        // 占位，initialize() 会用权威态整体替换；未 initialize 不进注册表
-        this.state = new AtomicReference<>(
-                DBMemoryState.initial(spec.getSeed(),
-                        DBSnapshotPointer.memoryCheckpoint(new CheckpointId(0L))));
+        // initialize() 立即用 DBManager.state() 的权威态与 HEAD 整体替换；
+        // 未 initialize 不进注册表，state() 不会被调用，不伪造初始指针。
+        this.state = new AtomicReference<>();
     }
 
     /** 同步取回权威态；必须在进入注册表、被任何实例 acquire 之前完成。 */
     void initialize() {
-        DBStateResult r = manager.state(id);
+        Result<DBStateResult> r = manager.state(id);
         if (!r.isSuccess()) {
             throw new IllegalStateException("DBFlyweight: 初始权威态查询失败: " + id,
-                    r.getError());
+                    r.getException());
         }
-        state.set(DBMemoryState.initial(r.getState(), r.getHead()));
+        state.set(DBMemoryState.initial(r.getValue().get().getState(),
+                r.getValue().get().getHead(), r.getValue().get().getCredentials()));
         // 判据窗口锚定当前 CHECKPOINT 基线：窗口只记本 Flyweight 生命周期
         // 内发生的 commit，纯内存、不查盘。
-        pathVerdicts.reset(DBSnapshotPointer.memoryCheckpoint(r.getHead().getCheckpoint()));
+        pathVerdicts.reset(DBSnapshotPointer.memoryCheckpoint(r.getValue().get().getHead().getCheckpoint()));
     }
 
     public Keyword getId() { return id; }
     public DBSpec getSpec() { return spec; }
-    public DBManager getManager() { return manager; }
+    /** 真实存储层句柄只在包内流转；用户只经 {@link DBSession} 的必要方法。 */
+    DBManager getManager() { return manager; }
     public DBMemoryState state() { return state.get(); }
 
     /** 独立判据窗口；自动压缩 / checkpoint 清理都<b>不</b>清空它（只 reset）。 */
     public DBPathVerdictCache pathVerdicts() { return pathVerdicts; }
 
     /** CAS 提交共享内存态；指针不匹配返回 false，由 Session 转成乐观锁失败。 */
+    /**
+     * <b>Session 侧唯一的所有权释放点</b>：内存态整体 CAS 替换成功后，
+     * 归还「旧账本 − 新账本」那批凭据的一份持有者。diff 完丢弃的
+     * INSTANCE、缓存淘汰 / jump 替换掉的 IDiff 全部落在这里——凭据账本
+     * 挂在 {@link DBMemoryState} 上，随 CAS 整体替换，不需要每个淘汰点
+     * 各自记账。CAS 失败时什么也不归还（旧态仍是权威）。
+     */
     public boolean compareAndSet(DBMemoryState expected, DBMemoryState next) {
-        return state.compareAndSet(expected, next);
+        if (!state.compareAndSet(expected, next)) return false;
+        DataOwnship.releaseAll(DataOwnship.minus(expected.getCredentials(),
+                next.getCredentials()));
+        return true;
     }
 
     /**
@@ -114,40 +133,6 @@ public final class DBFlyweight {
                     || !Objects.equals(p.getCommit(), memoryPointer.getCommit())) return;
             if (state.compareAndSet(cur, cur.withPointer(reliable))) return;
         }
-    }
-
-    /** 串行保序入队；仅本层与 Session 可见。 */
-    void syncSubmit(Runnable task) {
-        sync.submit(() -> {
-            try {
-                task.run();
-            } catch (Throwable t) {
-                syncFailure = t;
-            }
-        });
-    }
-
-    void reportSyncFailure(Throwable t) { syncFailure = t; }
-
-    /**
-     * 排空已入队的刷盘任务并<b>消费</b>此前累积的失败：返回非空即由调用方
-     * 转成对应结果类的 error。这是 Session 保证一致性的内部同步点，不是 API。
-     */
-    Throwable drainAndConsume() {
-        try {
-            sync.submit(() -> {}).get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return e;
-        } catch (java.util.concurrent.ExecutionException e) {
-            syncFailure = e.getCause();
-        } catch (java.util.concurrent.RejectedExecutionException e) {
-            // 已 shutdown（如 dispose 后重复排空）：没有可再等待的队列，
-            // 只消费已累积的失败，不向外抛 unchecked 异常。
-        }
-        Throwable t = syncFailure;
-        syncFailure = null;
-        return t;
     }
 
     /** 活跃 Session 实例 +1；已释放的 Flyweight 拒绝，调用方重试取新的。 */
@@ -219,14 +204,21 @@ public final class DBFlyweight {
                 }
             }
             if (!changed) return;
-            if (state.compareAndSet(cur, cur.at(cur.getCurrent(), cur.getPointer(), m))) return;
+            // 淘汰的是「缓存里的 IDiff 差分数据」：账本同步扣除，CAS 成功后
+            // 由 compareAndSet 的统一钩子归还差集那份所有权。
+            Set<IDataOwnship> creds = DataOwnship.newSet(cur.getCredentials());
+            creds.removeAll(DataOwnship.minus(
+                    DataOwnship.credentialsOf(cur.getTransitions()),
+                    DataOwnship.credentialsOf(m)));
+            if (compareAndSet(cur, cur.at(cur.getCurrent(), cur.getPointer(), m, creds))) return;
         }
     }
 
     void dispose() {
         pathVerdicts.clear();
-        drainAndConsume();     // 关闭前排空，绝不留下半条未结案的刷盘
+        // 最后一个 Session 实例释放：整份内存态的所有权凭据全量归还
+        DataOwnship.releaseAll(state.get().getCredentials());
+        // 队列与排空归 DBManager；本层释放后不再有未结案的刷盘
         refCount.set(DISPOSED);
-        sync.shutdown();
     }
 }

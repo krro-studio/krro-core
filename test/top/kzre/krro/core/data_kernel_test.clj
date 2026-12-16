@@ -4,7 +4,7 @@
    求值（diff-at）、应用（apply-ops）与值树边界都在
    `top.kzre.krro.core.data`（Clojure），容器一律是 Clojure 持久化容器；
    这两组用例因此也用 `clojure.test` 写，不再借 JUnit 去测 Clojure 的逻辑。
-   Java 侧 JUnit 只留给 Session / Flyweight / 门面 / 结果类等 Java 契约。
+   Java 侧 JUnit 只留给 Session / Flyweight / 门面 / 载荷数据类等 Java 契约。
 
    运行前需先编译同包 Java 接口并把编译产物放进 classpath：
      javac -d classes $(find java -name '*.java')

@@ -1,10 +1,12 @@
 package top.kzre.krro.core.data;
 
+import top.kzre.krro.core.util.Result;
+
 import clojure.lang.Keyword;
 
 /**
  * 数据库履约契约：krro-core 唯一定义的持久化入口，krro-platform 只做实现。
- * 提供 <b>AOF 的树形历史追踪能力</b>，是 {@link DBSession} 的底层支持。
+ * 提供 <b>提交历史的树形追踪能力</b>，是 {@link DBSession} 的底层支持。
  *
  * <p><b>对外承诺的数据模型</b>：数据由某一个 Checkpoint + 从该 Checkpoint
  * 开始的 Commit（一条 {@link DataItemDiff} 变换的提交）导出；Checkpoint 与 Commit 各有
@@ -28,35 +30,48 @@ import clojure.lang.Keyword;
  * COMMIT 与 CHECKPOINT 的额外元信息经参数类 {@link DBLogMeta} 传入；
  * HEAD 与压缩动作由 DBManager 以空元信息生成对应 {@link DBLog.Kind} 的日志。
  *
- * <p>本接口不由功能插件直接调用：Session 是用户唯一入口。
+ * <p><b>本接口是存储层，不是运行时权威</b>：运行时权威态在
+ * {@link DBSession} 的共享内存态里，本接口只负责归档与重放。异步消费在
+ * 实现侧，其失败在存储层之外没有人可以恢复，只有 Session 才握有
+ * 「重新提交 / 重试」的选择权，故失败一律带内转成 {@code Result.failure(...)} 的异常。
+ *
+ * <p><b>本接口不由功能插件或用户直接调用</b>：装配期由
+ * {@link Databases#install(DBManager)} 注入，{@code Databases.get()} 不对外
+ * 暴露；Session 是用户唯一入口。
  */
 public interface DBManager {
 
     /** id 取自 {@code spec.id}；纯内存登记，不触发 IO，不重复传递 id。 */
-    DBDefineResult define(DBSpec spec);
+    Result<DBDefineResult> define(DBSpec spec);
 
     /** id → DBSpec 查询：Session 构造与路由只传 id。 */
-    DBSpecResult spec(Keyword dbid);
+    Result<DBSpecResult> spec(Keyword dbid);
 
     /**
      * 1. 查询当前权威状态：内部已经从 Checkpoint 应用了所有 Commit，
      * 交付的是 {@link DataItem} 与 HEAD {@link DBSnapshotPointer}。
+     *
+     * <p><b>新 DB 尚未落盘时</b>，{@link DBSpec#getSeed()} 就是初始快照：
+     * HEAD 指向该快照的 CHECKPOINT 基线（{@code commit == null}、无 sha 的
+     * 不可靠内存指针），不存在「查询失败、head 为 null」这一态。只读查询
+     * 不自举、不写盘；首次写操作落盘后 HEAD 升级为可靠指针，节点位置不变
+     * （sha 是安全保证，不是位置）。成功时结果的 {@code head} 必不为 null。
      */
-    DBStateResult state(Keyword dbid);
+    Result<DBStateResult> state(Keyword dbid);
 
     /**
      * 2. 查询 Diff：给定两个指针，返回用于 from → to 迁移的
      * {@link DBDiffSequence}（{@link DataDiff} 序列）。
      *
      * <p>序列可携带<b>伴生的轻量路径元数据</b>
-     * {@link DBDiffSequence#getTouchedPaths()}：由本层从 AOF 记录顺手带上，
+     * {@link DBDiffSequence#getTouchedPaths()}：由本层从 提交记录顺手带上，
      * 不含任何 {@link DataDiff} 值、不需物化，供需要结构信息的消费方读取
      * （相交规则与 {@link DBPathVerdictCache#intersects} 共用）。不可用时
      * {@link DBDiffSequence#pathsKnown()} 为 false。
      * <b>{@link DBSession#pathChanged} 不依赖它</b>：判据是纯内存窗口，
      * 本 API 内不发生 IO。
      */
-    DBDiffResult diff(Keyword dbid, DBSnapshotPointer from, DBSnapshotPointer to);
+    Result<DBDiffResult> diff(Keyword dbid, DBSnapshotPointer from, DBSnapshotPointer to);
 
     /**
      * 3. 查询两点间的路径统计数据：步长、数据统计 blob 大小等，供 Session 决策从当前
@@ -70,23 +85,23 @@ public interface DBManager {
      * 由 Session 依当前数据分布选路（默认启发式见
      * {@link DBStats#preferCheckpoint()}）。
      */
-    DBStatsResult pathStats(Keyword dbid, DBSnapshotPointer from, DBSnapshotPointer to);
+    Result<DBStatsResult> pathStats(Keyword dbid, DBSnapshotPointer from, DBSnapshotPointer to);
 
     /**
      * 4. Commit（履约面，由 Session 调用）：{@code diff} 是 Session 内求出的
      * <b>完全数据库数据的提交</b>，故声明 {@link DatabaseDiff} 而非通用
      * {@link DataItemDiff}——履约面期待的就是数据库根级变换，类型上直接
-     * 挡住单个数据项的 diff 被写进 AOF。<b>不收裸
+     * 挡住单个数据项的 diff 被写进提交记录。<b>不收裸
      * {@code List<Oplog>}</b>，ops 只在实现层写盘时由
      * {@link DataItemDiff#getOps()} 取出编码。{@code meta} 是<b>审计元信息参数类</b>
      * {@link DBLogMeta}（message / email / username）。DBManager 据此按
      * {@link DBLog} 审计值按布局版本的编码标准编进同一
-     * 条 AOF 物理记录（共享整条 CRC），成功时由 {@link DBCommitResult#getLog()}
+     * 条 提交记录（共享整条 CRC），成功时由 {@link DBCommitResult#getLog()}
      * 返回该日志。
      *
      * <p>返回带 SHA 的可靠 {@link DBSnapshotPointer}（{@code getPointer()}）。
      */
-    DBCommitResult commit(Keyword dbid, DBSnapshotPointer parent,
+    Result<DBCommitResult> commit(Keyword dbid, DBSnapshotPointer parent,
                           DatabaseDiff diff, DBLogMeta meta);
 
     /**
@@ -103,7 +118,7 @@ public interface DBManager {
      *
      * <p>{@code meta} 是审计元信息参数类 {@link DBLogMeta}，<b>必须带非空
      * message</b>（Checkpoint 是可定位的版本，与 git 的版本 message 约定一致）；
-     * 不满足时以 {@link DBCheckpointResult} 的 {@code error} 返回、不执行归档。
+     * 不满足时以 {@code Result.failure(...)} 返回、不执行归档。
      * COMMIT 不强制 message。成功时 {@link DBCheckpointResult#getLog()} 返回按
      * 按布局版本的编码标准生成的 {@link DBLog.Kind#CHECKPOINT} 日志。
      *
@@ -111,7 +126,7 @@ public interface DBManager {
      * {@code base}：这条 Checkpoint 溯源边保留了历史先后顺序，压缩挖掉
      * 子树后仍能回溯更早基线。
      */
-    DBCheckpointResult checkpoint(Keyword dbid, DBSnapshotPointer base,
+    Result<DBCheckpointResult> checkpoint(Keyword dbid, DBSnapshotPointer base,
                                   DBLogMeta meta);
 
     /**
@@ -119,7 +134,55 @@ public interface DBManager {
      * 成功时 {@link DBHeadResult#getLog()} 返回 {@link DBLog.Kind#HEAD} 日志
      * （身份字段由本方法以 {@link DBLogMeta#empty()} 生成）。
      */
-    DBHeadResult head(Keyword dbid, DBSnapshotPointer target);
+    Result<DBHeadResult> head(Keyword dbid, DBSnapshotPointer target);
+
+    // ─────────────────── 7. 历史压缩（Compaction） ───────────────────
+    //
+    // <p><b>重排序与分组</b>：下面九个方法严格按<b>序号 1..9</b> 排列；
+    // 序号把两类方法分开归类——
+    // <ul>
+    //   <li><b>基元方法 1 / 7 / 8 / 9</b>：最基元的压缩 API，能表达所有整理
+    //       工作；分别标 {@code <b>基元 1</b>}，{@code <b>基元 7</b>}，
+    //       {@code <b>基元 8</b>}，{@code <b>基元 9</b>}。基元 1 连基线一起
+    //       删，基元 9 保留 CHECKPOINT、只清派生 COMMIT 与旁支，精确互补。</li>
+    //   <li><b>HEAD 遍历便利方法 2 / 3 / 4 / 5 / 6</b>：基于 HEAD 指针沿溯源
+    //       链遍历定位的方便操作，只做定位 + 组合基元，不引入新能力；
+    //       分别标 {@code <b>遍历 2</b>} … {@code <b>遍历 6</b>}。</li>
+    // </ul>
+    // 序号连续可读，基元与遍历不交错混排成一组；共同结果类只有一个
+    // {@link DBCompactResult}，不一种形态一个类；成功时 getLog() 返回
+    // {@link DBLog.Kind#COMPACT} 日志。
+    //
+    // <p><b>共同规则（九个方法都必须保证）</b>：
+    // <ol>
+    //   <li><b>除非特别说明，否则整理方法不会影响 HEAD 指针所在的
+    //       CHECKPOINT，以及其所有的子分支</b>。「特别说明」的例外只有
+    //       遍历 4 与遍历 6：二者会以 HEAD 指针建立 / 重建 CHECKPOINT，
+    //       因此<b>会改变头指针</b>。</li>
+    //   <li><b>如果用户指定的区域精确指向 HEAD 指针所在 CHECKPOINT 区域</b>
+    //       （主要发生在基元 1），<b>返回会携带错误信息</b>：由
+    //       {@code Result.failure(...)} 承载
+    //       {@link DBHeadCheckpointProtectedException}，不抛异常、不执行
+    //       整理。这是可判定的保护拒绝，调用方能与普通 I/O 故障区分。</li>
+    //   <li>保留下来的每个 COMMIT 必须能溯源到某个保留的 CHECKPOINT——
+    //       不存在「有 COMMIT 而无 CHECKPOINT 溯源」的游离子树。这种情况
+    //       数据根本无法恢复，因此它是 DBManager 必须维持的<b>不变量</b>，
+    //       不是需要额外调用清理方法去回收的状态；任何整理动作结束时都不
+    //       得留下这样的节点。</li>
+    //   <li>HEAD 所在的子树是权威分支；其余保留子树只是可达旁支，
+    //       {@link #head} 移动时仍按 {@link DBSnapshotPointer} 定位。</li>
+    // </ol>
+    // <p><b>为什么是多个方法而不是一个 spec 参数</b>：形态之间参数与语义
+    // 差别大，一个 spec 等于把接口变成带标签的联合类型。每种形态一个方法，
+    // 签名即语义；但结果形态一致，所以共用唯一结果类。反过来，<b>按数量 /
+    // 时间窗口、回收孤儿、保留 N 个 Checkpoint</b> 这类属于用户的策略决策：
+    // DBManager 无法编程判定「最近几个才算合适」，提供了也不能自动决断，
+    // 因此不进本接口；调用方若要，可先 {@link #history} 查树林自行决断，
+    // 再调基元。
+    // <p><b>树林</b>：没有历史压缩时状态是树；丢弃会在中间挖掉节点，剩下的
+    // 子树可能彼此失去共同根，树退化成树林（见 {@link DBHistoryForest}）。
+    // {@link DBCompactResult} 的 {@code head} / {@code keptCheckpoint} 标明
+    // 权威分支的保留边界。
 
     /**
      * <b>基元 1</b>：丢弃 {@code checkpoint} 指定的 CHECKPOINT，以及从它身上
@@ -130,7 +193,7 @@ public interface DBManager {
      * 指向 HEAD 指针所在 CHECKPOINT 区域时，{@link DBCompactResult} 携带
      * {@link DBHeadCheckpointProtectedException} 错误信息返回。
      */
-    DBCompactResult discardCheckpointSubtree(
+    Result<DBCompactResult> discardCheckpointSubtree(
             Keyword dbid, DBSnapshotPointer checkpoint);
 
     /**
@@ -139,7 +202,7 @@ public interface DBManager {
      * 不压缩、不合并链上节点。结果是一条从无父 CHECKPOINT 到 HEAD 的
      * 单链，但仍带若干 CHECKPOINT 基线。
      */
-    DBCompactResult linearizeHistory(Keyword dbid);
+    Result<DBCompactResult> linearizeHistory(Keyword dbid);
 
     /**
      * <b>遍历 3</b>：折叠历史 = <b>线性化历史 + 历史的所有 COMMIT</b>。
@@ -151,7 +214,7 @@ public interface DBManager {
      * 子分支</b>，所以折叠的是「HEAD 溯源链上的历史段」，最近 CHECKPOINT →
      * HEAD 之间与该 CHECKPOINT 的子分支不受影响。想连这些一起丢，用遍历 6。
      */
-    DBCompactResult foldHistory(Keyword dbid);
+    Result<DBCompactResult> foldHistory(Keyword dbid);
 
     /**
      * <b>遍历 4</b>：丢弃所有历史，直到 HEAD 指针。
@@ -163,7 +226,7 @@ public interface DBManager {
      * CHECKPOINT 的子分支（<b>包括往后的 COMMIT</b>）重挂到新基线后保留。
      * 与遍历 6 的区别正在于本方法不丢弃往后的 COMMIT。
      */
-    DBCompactResult discardBeforeHead(Keyword dbid);
+    Result<DBCompactResult> discardBeforeHead(Keyword dbid);
 
     /**
      * <b>遍历 5</b>：丢弃所有历史，直到 <b>HEAD 指针所在的 CHECKPOINT</b>。
@@ -173,7 +236,7 @@ public interface DBManager {
      * <b>以及其所有子分支</b>按共同规则 1 原样保留（含往后的 COMMIT）。
      * 相比遍历 4，省掉了重建基线与重挂子树的开销。
      */
-    DBCompactResult discardBeforeHeadCheckpoint(Keyword dbid);
+    Result<DBCompactResult> discardBeforeHeadCheckpoint(Keyword dbid);
 
     /**
      * <b>遍历 6</b>：丢弃所有，<b>以 HEAD 指针重建 CHECKPOINT</b>，
@@ -184,7 +247,7 @@ public interface DBManager {
      * 一个新 CHECKPOINT、无 COMMIT。与遍历 4 互补：后者保留重挂后往后的
      * COMMIT，本方法不保留。
      */
-    DBCompactResult rebuildHeadCheckpoint(Keyword dbid);
+    Result<DBCompactResult> rebuildHeadCheckpoint(Keyword dbid);
 
     /**
      * <b>基元 7</b>：融并 COMMIT。把 {@code from} → {@code to} 之间一段连续的
@@ -194,7 +257,7 @@ public interface DBManager {
      * <p>这是「折叠历史」的基元；与 {@link #moveCheckpoint} 配合可把图整理
      * 成任意形状。
      */
-    DBCompactResult mergeCommits(Keyword dbid,
+    Result<DBCompactResult> mergeCommits(Keyword dbid,
                               DBSnapshotPointer from, DBSnapshotPointer to);
 
     /**
@@ -221,7 +284,7 @@ public interface DBManager {
      *   <li>向上 DataDiff 存在分支时，移动后<b>继承该分支</b>，不另造根。</li>
      * </ul>
      */
-    DBCompactResult moveCheckpoint(Keyword dbid, DBSnapshotPointer checkpoint,
+    Result<DBCompactResult> moveCheckpoint(Keyword dbid, DBSnapshotPointer checkpoint,
                                 long offset);
 
     /**
@@ -238,15 +301,18 @@ public interface DBManager {
      * {@link DBCompactResult} 携带 {@link DBHeadCheckpointProtectedException}
      * 错误信息返回，不执行清理。
      */
-    DBCompactResult discardCheckpointCommits(
+    Result<DBCompactResult> discardCheckpointCommits(
             Keyword dbid, DBSnapshotPointer checkpoint);
 
     /**
-     * 8. 整个数据库状态历史查询：Checkpoint / Commit / DataDiff 形成的
+     * 8. 整个数据库的<b>审计历史查询</b>：Checkpoint / Commit 拓扑形成的
      * <b>树林</b>（{@link DBHistoryForest}），多根、互不连通，不是单棵树。
      * 每个 {@link DBCommitNode} 是一条 {@code parent → commit} 的有向边，
-     * 载荷为该步 {@link DataDiff}。
+     * 只带 {@code checkpoint / commit / parent / sha} 审计与指针信息，
+     * <b>边不带载荷、不返回 {@link DataDiff} 等业务对象</b>，查询不物化
+     * 差分、不发生所有权交接。差分载荷由 {@link #diff} 的
+     * {@link DBDiffSequence#getSteps()} 单独交付。
      */
 
-    DBHistoryResult history(Keyword dbid);
+    Result<DBHistoryResult> history(Keyword dbid);
 }

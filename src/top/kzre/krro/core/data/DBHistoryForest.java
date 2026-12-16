@@ -7,10 +7,16 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 整个数据库状态历史：<b>Checkpoint、Commit 以及之间的 DataDiff 形成的树林
- * （forest）</b>。由 {@link DBManager#history(clojure.lang.Keyword)} 一次性
- * 给出，是只读快照；Session 不持有它，只在「整个历史查询」与
+ * 整个数据库的<b>审计历史树林（forest）</b>：Checkpoint 与 Commit 之间的
+ * 拓扑关系。由 {@link DBManager#history(clojure.lang.Keyword)} 一次性给出，
+ * 是只读快照；Session 不持有它，只在「整个历史查询」与
  * {@code undo / redo} 定位时向 DBManager 取。
+ *
+ * <p><b>树林里没有业务数据</b>：节点只带 {@code checkpoint / commit /
+ * parent / sha} 这类审计与指针信息，<b>不含 {@link DataDiff} 等实际业务
+ * 对象</b>，查询不物化差分、不发生所有权交接。差分载荷只由
+ * {@link DBManager#diff} 的 {@link DBDiffSequence#getSteps()} 交付，供
+ * Session 做节点迁移。
  *
  * <p><b>为什么不是 Tree</b>：数据 = 某个 Checkpoint + 从它开始的 Commit 序列
  * 导出，每个 Checkpoint 都是一份完整基线、各自是一棵子树的根，因此本结构
@@ -33,9 +39,7 @@ import java.util.Map;
  *       子树的根。<b>Checkpoint 本身不是 Commit 节点</b>，不出现在
  *       {@code nodes} 里。</li>
  *   <li>{@code nodes}：所有 {@link DBCommitNode}。每个节点<b>就是一条有向
- *       边</b> {@code parent → commit}，边的载荷是该步的
- *       {@link DataDiff}：{@code diff.apply} 从父状态到子状态，
- *       {@code diff.undo} 反向。</li>
+ *       边</b> {@code parent → commit}，边不带载荷，只描述先后与溯源。</li>
  *   <li>{@code children}：按 {@code (CheckpointId, parent CommitId)} 两级
  *       索引的子节点表，用于沿树向下走；不按裸 CommitId 索引。
  *       <b>parent 可为 null</b>：{@code childrenOf(cp, null)} 给出从该
@@ -44,7 +48,7 @@ import java.util.Map;
  *   <li>{@code head}：全局唯一 HEAD {@link DBSnapshotPointer}，标明权威
  *       分支所在节点；<b>可以是 {@code commit == null} 的基线指针</b>
  *       （刚 checkpoint 完的「新 CHECKPOINT + 无 COMMIT」形态正是它）。
- *       分支只是 AOF 的 parent 关系逼出来的，没有 branch 抽象、
+ *       分支只是提交记录的 parent 关系逼出来的，没有 branch 抽象、
  *       没有 per-branch HEAD。</li>
  * </ul>
  *
@@ -57,6 +61,10 @@ import java.util.Map;
  * 可空表示尚未获得可靠指针。基线位置本身是
  * {@code DBSnapshotPointer(checkpoint, null, sha)}，不是节点、不在
  * {@code nodes} 里，也不需要一次空提交来占位。
+ *
+ * <p><b>历史是审计信息，不是状态重建的入口</b>：要迁移状态仍须经
+ * {@link DBSession#jump} 的三条路由（持有 diff / 查迁移序列 / 从
+ * CHECKPOINT 同步重建），本结构只负责定位节点。
  *
  * <p>因此 {@link CommitId} <b>不是全局唯一键</b>：不同 Checkpoint 下完全
  * 可能有相同 idNumber 的 Commit。所有按节点查询的入口都必须带

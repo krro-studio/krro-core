@@ -1,5 +1,7 @@
 package top.kzre.krro.core.data;
 
+import top.kzre.krro.core.util.Result;
+
 import java.util.List;
 
 /**
@@ -8,17 +10,17 @@ import java.util.List;
  * 感知，只有结构 diff 的能力。
  *
  * <p><b>没有 branch 抽象</b>：本系统<b>不存在 git 那种为不同 branch 维护不同
- * HEAD 指针</b>的模型。所谓「分支」只是 AOF 记录里 {@code parentIdx} 逼出来的
+ * HEAD 指针</b>的模型。所谓「分支」只是 提交记录里 {@code parentIdx} 逼出来的
  * 树形历史，不是 git 的分支概念；HEAD 只有一个，定位到某个节点叫
  * <b>节点跳转（jump）</b>，不叫 checkout。因此也不存在「在任意基点提交」：
  * 见 {@link #commit(DBSnapshotPointer, DataItem, DBLogMeta)}。
  *
- * <p><b>两层</b>：{@link DBManager} 提供 AOF 的树形历史追踪能力（底层支持）；
+ * <p><b>两层</b>：{@link DBManager} 提供 提交历史的树形追踪能力（底层支持）；
  * 本接口在内存上对数据形成追踪，并异步刷盘到 DBManager。**用户对
  * DBManager 不感知**，也不感知刷盘：接口上没有任何 pending / error / await
  * 之类暴露异步状态的方法，一致性保证的责任留在 Session 内部——每次需要
  * 权威语义的操作开工前由 Session 自行排空并消费此前的刷盘结果，失败以
- * 对应结果类的 {@code error} 带内返回，用户只看 {@code isSuccess()}。
+ * {@code Result.failure(...)} 的异常带内返回，用户只看 {@code isSuccess()}。
  *
  * <p><b>创建即加载</b>：DBManager 的「查询当前权威状态」承诺内部已从
  * Checkpoint 应用所有 Commit、直接交付 {@link DataItem}；Flyweight 在进入
@@ -47,6 +49,26 @@ import java.util.List;
  * 开关直接提到本接口上，语义作用于<b>共享的 {@link DBFlyweight}</b>——任一
  * 实例 set，同 id 全部实例 get 到同一份值，配置随 Flyweight 生灭，不落盘、
  * 不跨进程、不进 SPI。默认值见各 setter 的说明。
+ *
+ * <p><b>全权代理：必要方法在本接口重新暴露，不给存储层句柄</b>：
+ * {@code Databases.get()} 包内可见、用户拿不到 {@link DBManager} 实例，
+ * 接口上也没有 {@code getManager()}。{@link DBManager} 的 18 方法里只有
+ * <b>不返回资源</b>的动作类方法被收回本接口（去掉 {@code dbid}，Session
+ * 自带 id）：{@code define}、{@link #moveHead} 与九个压缩形态；它们都是
+ * 会改动存储层历史或装配前提的动作，必须经 Session 才能知道
+ * <b>什么时候得刷新数据</b>——成功后按结果里的 HEAD 走 {@link #jump} 的
+ * 路由（手里持有的 diff 双向 apply / steps 查迁移序列 / 从 CHECKPOINT
+ * 同步重建），由 {@link #pathChanged} 之外的内部统计选 steps 还是 checkpoint。
+ *
+ * <p><b>返回资源的方法不回到用户手里</b>：{@code spec} / {@code state} /
+ * {@code diff} / {@code pathStats} / {@code history} 的结果里携带
+ * {@link DBSpec} 定义、{@link DataItem} 权威态、{@link DBDiffSequence}
+ * 迁移序列、{@link DBStats} 决策统计、{@link DBHistoryForest} 树林这类
+ * 数据资源与内部决策数据，只由 Session 内部与装配层使用（创建即加载、
+ * {@link #jump} 三路由、{@link #undo} / {@link #redo} 定位、{@link #getSpec}）；
+ * {@code commit} / {@code checkpoint} 由本接口的语义 API 接管。用户接触
+ * 数据的入口只有 {@link #state()} 的内存态、{@link #log()} 的历史树林与
+ * {@link #pathChanged} 的失效判据。
  *
  * <p>结果一律用顶层唯一定义、{@code DB} 前缀的专属类，无泛型、不返回裸
  * 数据；失败与失效不向外抛异常。<b>唯一例外是 {@link #pathChanged}</b>：
@@ -102,6 +124,14 @@ public interface DBSession extends AutoCloseable {
 
     // ─────────────────────── 操作 ───────────────────────
 
+    /**
+     * 本 Session 的 {@link DBSpec} 定义（含 per-DB 类型集）。<b>只给定义
+     * 元数据，不给存储层句柄</b>：运行时权威在本 Session 的共享内存态，
+     * {@link DBManager} 只在装配期被取用，用户与功能插件一律经 Session
+     * 操作。需要类型集做顶层包装时从这里取，不必绕去门面查存储层。
+     */
+    DBSpec getSpec();
+
     /** 当前全局唯一的 HEAD 指针；无 sha 时表示内存态指针。 */
     DBSnapshotPointer head();
 
@@ -115,7 +145,7 @@ public interface DBSession extends AutoCloseable {
      * 异步刷盘到 DBManager；刷盘拿到 SHA 后由 Session 内部把指针升级为
      * 可靠指针，用户不感知。
      */
-    DBUpdateResult commit(DataItem next);
+    Result<DBUpdateResult> commit(DataItem next);
 
     /**
      * 提交：<b>{@code base} 是乐观锁读点，不是任意基点，也不是分支起点</b>。
@@ -124,7 +154,7 @@ public interface DBSession extends AutoCloseable {
      *
      * <p>git 的正常 API 并不支持任意基点提交：{@code git commit} 永远以当前
      * HEAD 为父；只有 plumbing 层的 {@code git commit-tree} 能指定父对象，
-     * 但那是造对象、不是「在某分支的任意基点提交」。本系统同理——AOF 的分支
+     * 但那是造对象、不是「在某分支的任意基点提交」。本系统同理——提交记录 的分支
      * 是父指针逼出来的，没有 branch 抽象，所以这里只接受当前 HEAD 作为读点。
      *
      * <p><b>无变化不提交</b>：Session 内求出的 ops 为空即数据没变化，返回
@@ -137,7 +167,7 @@ public interface DBSession extends AutoCloseable {
      * 由 Session 原样转交 {@link DBManager#commit}；DBManager 据此按
      * 生成 COMMIT 审计值并在成功结果中返回；编码标准由 DBManager 的布局版本决定。
      */
-    DBUpdateResult commit(DBSnapshotPointer base, DataItem next, DBLogMeta meta);
+    Result<DBUpdateResult> commit(DBSnapshotPointer base, DataItem next, DBLogMeta meta);
 
     /**
      * <b>节点跳转（jump）</b>：把当前位置移到 {@code target} 指向的节点，
@@ -146,9 +176,9 @@ public interface DBSession extends AutoCloseable {
      * 判定若从 Checkpoint 同步查更合适，就显式查权威态。
      *
      * <p>不是 git 的 checkout：没有 branch、没有 per-branch HEAD，
-     * 也没有工作树切换语义，只是 AOF 树林里的节点定位。
+     * 也没有工作树切换语义，只是 提交树林里的节点定位。
      */
-    DBJumpResult jump(DBSnapshotPointer target);
+    Result<DBJumpResult> jump(DBSnapshotPointer target);
 
     /**
      * 方便 API：HEAD <b>后退 1 步</b>。目标节点由 {@link #log()} 的历史树林
@@ -156,18 +186,17 @@ public interface DBSession extends AutoCloseable {
      * 双向 diff 时不再读盘。已在根（无父节点）时以 {@link DBJumpResult} 的
      * {@code error} 返回，不静默停在原地。
      */
-    DBJumpResult undo();
+    Result<DBJumpResult> undo();
 
     /**
      * 方便 API：HEAD <b>前进一步，沿着最近产生的 diff 链路</b>。目标取当前
      * 节点在历史树林里<b>最后产生</b>的那个子节点，定位后交给
-     * {@link #jump}；没有子节点时以 {@link DBJumpResult} 的 {@code error}
-     * 返回。
+     * {@link #jump}；没有子节点时以 {@code Result.failure(...)} 携带异常返回。
      *
-     * <p>分支是 AOF 的 parent 关系逼出来的，不是 git 的 branch：这里只沿
+     * <p>分支是 提交记录的 parent 关系逼出来的，不是 git 的 branch：这里只沿
      * 最近产生的那条子链前进一步，没有 branch 选择、没有 per-branch HEAD。
      */
-    DBJumpResult redo();
+    Result<DBJumpResult> redo();
 
     /**
      * <b>基线归档</b>：不接 root，root 由 DBManager 从权威链自己算。
@@ -176,13 +205,13 @@ public interface DBSession extends AutoCloseable {
      * message 的归档在工程上非常糟糕（与 git 一致，版本要能辨识）。因此
      * {@code meta} 必须是由 {@link DBLogMeta#checkpoint} 构造的、带非空
      * message 的参数类——<b>message 必须</b>，与 git 的版本 message 约定
-     * 一致；不满足时以 {@link DBCheckpointResult} 的
-     * {@code error} 返回，不抛异常、不执行归档。COMMIT 不强制 message。
+     * 一致；不满足时以 {@code Result.failure(...)} 携带异常返回，不抛异常、
+     * 不执行归档。COMMIT 不强制 message。
      */
-    DBCheckpointResult checkpoint(DBLogMeta meta);
+    Result<DBCheckpointResult> checkpoint(DBLogMeta meta);
 
-    /** 整个状态历史查询：Checkpoint/Commit/DataDiff 树林。 */
-    DBHistoryResult log();
+    /** 整个审计历史查询：Checkpoint / Commit 拓扑树林，不含 DataDiff 业务对象。 */
+    Result<DBHistoryResult> log();
 
     /**
      * <b>物化缓存的失效判据</b>：给定 {@code path} 与观测点
@@ -218,6 +247,40 @@ public interface DBSession extends AutoCloseable {
      * {@link #getMaxDiffCacheSize()} 联动</b>。
      */
     DBPathStatus pathChanged(List<Object> path, DBSnapshotPointer observedAt);
+
+    // ─────────────── DBManager 的必要方法（去掉 dbid，全权代理） ───────────────
+
+    /**
+     * 登记一份 {@link DBSpec}（id 取自 {@code spec.id}）。<b>纯内存登记、
+     * 不触发 IO、不改 HEAD、不改历史</b>，是唯一允许在 Session 之外也存在的
+     * 装配动作（见 {@link Databases#define(DBSpec)}）——它是 {@code createSession}
+     * 的前置条件，用户必须能定义第一个 DBSpec。从已有 Session 调用同样转发，
+     * 不构成绕过：它不碰权威链，故没有一致性风险。
+     */
+    Result<DBDefineResult> define(DBSpec spec);
+
+    /**
+     * 移动 HEAD 指针到 {@code target}。<b>必须经 Session 代理</b>：成功后
+     * Session 按 {@link #jump} 的完整路由刷新内存态，避免用户直接改
+     * 存储层的头指针造成内存态与存储层分叉。
+     */
+    Result<DBHeadResult> moveHead(DBSnapshotPointer target);
+
+    /**
+     * 九个压缩形态的代理，签名即语义、共用 {@link DBCompactResult}。
+     * 遍历 4 / 6 会改变 HEAD，成功后 Session 据结果的 {@code getHead()}
+     * 走 {@link #jump} 刷新；其余形态不改 HEAD 链内容，只转发不刷新
+     * （持有 diff 指向被回收节点时由 {@link #jump} 的路由 3 兜底）。
+     */
+    Result<DBCompactResult> discardCheckpointSubtree(DBSnapshotPointer checkpoint);
+    Result<DBCompactResult> linearizeHistory();
+    Result<DBCompactResult> foldHistory();
+    Result<DBCompactResult> discardBeforeHead();
+    Result<DBCompactResult> discardBeforeHeadCheckpoint();
+    Result<DBCompactResult> rebuildHeadCheckpoint();
+    Result<DBCompactResult> mergeCommits(DBSnapshotPointer from, DBSnapshotPointer to);
+    Result<DBCompactResult> moveCheckpoint(DBSnapshotPointer checkpoint, long offset);
+    Result<DBCompactResult> discardCheckpointCommits(DBSnapshotPointer checkpoint);
 
     /** 释放本实例对 Flyweight 的占用，幂等；内部排空刷盘队列，不向外抛异常。 */
     @Override void close();

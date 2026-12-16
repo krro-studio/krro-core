@@ -1,28 +1,23 @@
 package top.kzre.krro.core.data;
 
+
 /**
- * 整个数据库状态历史查询的专属结果，载荷为 {@link DBHistoryForest}
- * （Checkpoint / Commit / DataDiff 形成的树林，多根、互不连通，不是单棵树）。
+ * <b>成功载荷的纯数据类</b>：DBHistoryResult 的成功载荷字段（由 Result 容器承载）。
  *
- * <p>顶层唯一定义、{@code DB} 前缀、无泛型、不返回裸数据；构造器私有只走
- * {@code ok} / {@code fail}。失败与失效一律由本类表达，不向外抛异常，
- * 底层故障原样作 {@code error} 保留。日后加字段只改这一份。
+ * <p>由 {@link top.kzre.krro.core.util.Result} 容器直接承载：API 返回
+ * {@code Result<DBHistoryResult>}，成功态经 {@code getValue()} 取到本类实例，
+ * 失败态由 {@code getException()} 表达、载荷不可观测。<b>本类不包容器、
+ * 不转发 isSuccess / getError</b>，三态只在容器里有一份。
+ *
+ * <p><b>载荷是审计信息</b>：{@link DBHistoryForest} 只给 Checkpoint /
+ * Commit 拓扑与指针可靠性，不含 {@link DataDiff} 等实际业务对象。
  */
 public final class DBHistoryResult {
-    private final boolean success;
     private final DBHistoryForest forest;
-    private final Throwable error;
 
-    private DBHistoryResult(boolean success, DBHistoryForest forest, Throwable error) {
-        this.success = success;
+    public DBHistoryResult(DBHistoryForest forest) {
         this.forest = forest;
-        this.error = error;
     }
 
-    public static DBHistoryResult ok(DBHistoryForest forest) { return new DBHistoryResult(true, forest, null); }
-    public static DBHistoryResult fail(Throwable e) { return new DBHistoryResult(false, null, e); }
-
-    public boolean isSuccess() { return success; }
     public DBHistoryForest getForest() { return forest; }
-    public Throwable getError() { return error; }
 }

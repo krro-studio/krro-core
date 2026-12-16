@@ -1,30 +1,41 @@
 package top.kzre.krro.core.data;
 
+import java.util.Set;
+
+
 /**
- * 查询当前权威状态的专属结果：DBManager 内部已从 Checkpoint 应用所有 Commit，交付 {@code state} 与 {@code head} 指针。
+ * <b>成功载荷的纯数据类</b>：DBStateResult 的成功载荷字段（由 Result 容器承载）。
  *
- * <p>顶层唯一定义、{@code DB} 前缀、无泛型、不返回裸数据；构造器私有只走
- * {@code ok} / {@code fail}。失败与失效一律由本类表达，不向外抛异常，
- * 底层故障原样作 {@code error} 保留。日后加字段只改这一份。
+ * <p>由 {@link top.kzre.krro.core.util.Result} 容器直接承载：API 返回
+ * {@code Result<DBStateResult>}，成功态经 {@code getValue()} 取到本类实例，
+ * 失败态由 {@code getException()} 表达、载荷不可观测。<b>本类不包容器、
+ * 不转发 isSuccess / getError</b>，三态只在容器里有一份。
  */
 public final class DBStateResult {
-    private final boolean success;
     private final DataItem state;
     private final DBSnapshotPointer head;
-    private final Throwable error;
+    private final Set<IDataOwnship> credentials;
 
-    private DBStateResult(boolean success, DataItem state, DBSnapshotPointer head, Throwable error) {
-        this.success = success;
+    /**
+     * <b>Kotlin 交付边界转移进来的所有权凭据</b>：{@code state} 载荷内部
+     * 的裸 {@link IDataOwnship} 叶子（身份去重），由
+     * {@code DBValueCodecV1.unwrapTree} 在解包遍历时零额外开销收集。
+     * Session 的初始内存态账本据此登记，seed / 读盘产生的实例才有归还点。
+     */
+    public DBStateResult(DataItem state, DBSnapshotPointer head,
+                         Set<IDataOwnship> credentials) {
         this.state = state;
         this.head = head;
-        this.error = error;
+        this.credentials = credentials == null
+                ? DataOwnship.newSet() : DataOwnship.newSet(credentials);
     }
 
-    public static DBStateResult ok(DataItem state, DBSnapshotPointer head) { return new DBStateResult(true, state, head, null); }
-    public static DBStateResult fail(Throwable e) { return new DBStateResult(false, null, null, e); }
+    /** 无凭据载荷的便捷构造（如纯标量 / 空 seed 的测试夹具）。 */
+    public DBStateResult(DataItem state, DBSnapshotPointer head) {
+        this(state, head, null);
+    }
 
-    public boolean isSuccess() { return success; }
     public DataItem getState() { return state; }
     public DBSnapshotPointer getHead() { return head; }
-    public Throwable getError() { return error; }
+    public Set<IDataOwnship> getCredentials() { return credentials; }
 }

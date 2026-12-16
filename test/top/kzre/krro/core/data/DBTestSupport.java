@@ -1,13 +1,23 @@
 package top.kzre.krro.core.data;
 
+import top.kzre.krro.core.util.Result;
+
+import clojure.lang.AFn;
+import clojure.lang.IPersistentVector;
+import clojure.lang.ISeq;
 import clojure.lang.Keyword;
+import clojure.lang.MapEntry;
 import clojure.lang.PersistentArrayMap;
+import clojure.lang.PersistentVector;
 import clojure.lang.RT;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -15,12 +25,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * JUnit 5 测试夹具（仅存在于测试源，不进 core/java 契约树）。
  *
- * <p>纯 Java 自洽、不注入 diff SPI：求值内核的 Clojure ns 由<b>调用方自己
- * 加载</b>（见 {@link #install()}），{@link Databases} 只静态取 Var 并 invoke。值树一律用 Clojure 持久化容器构造（{@link RT#map} /
- * {@link PersistentArrayMap#EMPTY}）。{@link JavaDiffSpec} 只是把 ops 委托给
- * {@link Databases#wrapDataItemDiff} 的便利方法，{@link FakeDBManager} 是
- * {@link DBManager} 18 个方法的一份内存履约实现。两者都只实现够用的语义，
- * 不复制求值逻辑。
+ * <p><b>纯 Java 自洽，不加载求值内核的 Clojure ns</b>：JUnit 的源文件与
+ * 资源里没有 {@code data.clj}，{@code RT.load} 必然 FileNotFoundException。
+ * 调用方按 Clojure 惯例自己准备 Var 绑定（{@link JavaDiffKernel#installVars()}
+ * 把两个内核 Var 绑成纯 Java 桩），{@link Databases} 只静态取 Var 并 invoke。
+ * 值树一律用 Clojure 持久化容器构造（{@link RT#map} /
+ * {@link PersistentArrayMap#EMPTY}）。{@link JavaDiffSpec} 只把 ops 交给夹具
+ * 的 {@link JavaDiffKernel} 应用；{@link FakeDBManager} 是 {@link DBManager}
+ * 18 个方法的一份内存履约实现。桩只服务于 Java 契约测试（Session /
+ * Flyweight / 结果类），Clojure 内核逻辑由 {@code data_test} /
+ * {@code data_kernel_test} 测，不在 JUnit 里测。
  */
 final class DBTestSupport {
 
@@ -36,12 +50,12 @@ final class DBTestSupport {
         return Keyword.intern("junit." + name + "." + SEQ.incrementAndGet());
     }
 
-    /** 一次性的全局装配：调用方自己加载求值内核 ns，再显式 install DBManager。 */
+    /** 一次性的全局装配：调用方自己准备内核 Var 绑定，再显式 install DBManager。 */
     static synchronized void install() {
         if (installed) return;
-        // Clojure 惯例：调用方负责把 ns 加载进运行时，门面不 require、不 deref。
-        RT.var("clojure.core", "require")
-                .invoke(clojure.lang.Symbol.intern("top.kzre.krro.core.data"));
+        // JUnit 不把 data.clj 列入源/资源：调用方自己绑定 Var，门面不 require、
+        // 不 deref。绝不触发 RT.load，否则就是 Could not locate ... data.clj。
+        JavaDiffKernel.installVars();
         DBManager existing = null;
         try {
             existing = Databases.get();
@@ -95,16 +109,220 @@ final class DBTestSupport {
 
     // ──────────────────────── 纯 Java 测试辅助 ────────────────────────
 
+    // ──────────────────── 内核 Var 的纯 Java 绑定 ────────────────────
+
     /**
-     * 只做一件事：把一段 ops 委托给 {@link Databases#wrapDataItemDiff} 恢复
-     * 的 Clojure 应用器执行。夹具<b>不注入任何 diff SPI</b>，也不自写
-     * 第二份结构 diff / apply / inverse 实现。
+     * <b>JUnit 夹具自己准备的求值桩</b>：把 {@code db-diff-spec} /
+     * {@code wrap-data-item-diff} 两个 Var 绑定为纯 Java 实现。
+     *
+     * <p>这不是第二份被测内核，而是让 JUnit 能测 Java 契约的最小履约桩：
+     * {@code diffAt} 贴近 Clojure 内核（identical? 短路 → map 逐键 →
+     * vector 逐 index → 叶子 REPLACE/INSERT/DELETE），{@code applyOps} 按
+     * 同一套 op-compare 排序后用 {@link RT#assoc} / {@code IPersistentMap.without} 操作
+     * Clojure 持久化容器。JUnit 侧不加载 {@code data.clj}，也就不需要把
+     * Clojure 源文件列入测试资源；真正的求值逻辑仍只由 Clojure 测试套件覆盖。
      */
+    static final class JavaDiffKernel {
+
+        static void installVars() {
+            RT.var("top.kzre.krro.core.data", "db-diff-spec")
+                    .bindRoot(new AFn() {
+                        @Override public Object invoke() {
+                            return new Databases.DatabaseDiffSpec() {
+                                @Override public DatabaseDiff diffDatabase(
+                                        DataTypeRegistry types, DataItem old, DataItem next) {
+                                    List<Oplog> ops = new ArrayList<>();
+                                    diffAt(types, new ArrayList<Object>(),
+                                            rootValue(old), rootValue(next), ops);
+                                    return new Diff(ops, true);
+                                }
+                            };
+                        }
+                    });
+            RT.var("top.kzre.krro.core.data", "wrap-data-item-diff")
+                    .bindRoot(new AFn() {
+                        @Override public Object invoke(Object types, Object ops) {
+                            @SuppressWarnings("unchecked")
+                            List<Oplog> os = (List<Oplog>) ops;
+                            return new Diff(new ArrayList<>(os), true);
+                        }
+                    });
+        }
+
+        static final class Diff implements DatabaseDiff {
+            private final List<Oplog> ops;
+            private final boolean fwd;
+            Diff(List<Oplog> ops, boolean fwd) {
+                this.ops = Collections.unmodifiableList(new ArrayList<>(ops));
+                this.fwd = fwd;
+            }
+            @Override public DataItem apply(DataItem base) { return applyOps(ops, fwd, base); }
+            @Override public List<Oplog> getOps() { return ops; }
+            @Override public boolean isEmpty() { return ops.isEmpty(); }
+            @Override public DataItemDiff inverse() { return new Diff(ops, !fwd); }
+        }
+
+        /** 顶层壳只拆一层；INSTANCE 叶子保留 DataItem 形态。 */
+        static Object rootValue(Object v) {
+            if (!(v instanceof DataItem)) return v;
+            DataItem it = (DataItem) v;
+            return it.getKind() == DataKind.INSTANCE ? it : it.getData();
+        }
+
+        static void diffAt(DataTypeRegistry types, List<Object> path,
+                           Object old, Object next, List<Oplog> out) {
+            if (old == next) return;
+            if (old instanceof clojure.lang.IPersistentMap
+                    && next instanceof clojure.lang.IPersistentMap) {
+                Set<Object> keys = new LinkedHashSet<>();
+                for (ISeq s = RT.seq(old); s != null; s = s.next())
+                    keys.add(((MapEntry) s.first()).getKey());
+                for (ISeq s = RT.seq(next); s != null; s = s.next())
+                    keys.add(((MapEntry) s.first()).getKey());
+                for (Object k : keys) {
+                    List<Object> p = conj(path, k);
+                    boolean ho = hasKey(old, k), hn = hasKey(next, k);
+                    if (ho && hn) diffAt(types, p, RT.get(old, k), RT.get(next, k), out);
+                    else if (hn) out.add(Oplog.insert(p, DataItem.wrap(types, RT.get(next, k))));
+                    else out.add(Oplog.delete(p, DataItem.wrap(types, RT.get(old, k))));
+                }
+            } else if (old instanceof IPersistentVector && next instanceof IPersistentVector) {
+                int no = RT.count(old), nn = RT.count(next);
+                for (int i = 0; i < Math.max(no, nn); i++) {
+                    List<Object> p = conj(path, (long) i);
+                    boolean ho = i < no, hn = i < nn;
+                    if (ho && hn) diffAt(types, p, RT.nth(old, i), RT.nth(next, i), out);
+                    else if (hn) out.add(Oplog.insert(p, DataItem.wrap(types, RT.nth(next, i))));
+                    else out.add(Oplog.delete(p, DataItem.wrap(types, RT.nth(old, i))));
+                }
+            } else {
+                out.add(Oplog.replace(path, DataItem.wrap(types, old),
+                        DataItem.wrap(types, next)));
+            }
+        }
+
+        static boolean hasKey(Object m, Object k) {
+            for (ISeq s = RT.seq(m); s != null; s = s.next())
+                if (((MapEntry) s.first()).getKey().equals(k)) return true;
+            return false;
+        }
+
+        static List<Object> conj(List<Object> p, Object k) {
+            List<Object> q = new ArrayList<>(p);
+            q.add(k);
+            return q;
+        }
+
+        static DataItem applyOps(List<Oplog> ops, boolean fwd, DataItem base) {
+            List<Oplog> sorted = new ArrayList<>(ops);
+            Collections.sort(sorted, new Comparator<Oplog>() {
+                @Override public int compare(Oplog a, Oplog b) { return compareOps(a, b); }
+            });
+            Object tree = rootValue(base);
+            if (fwd) {
+                for (Oplog op : sorted) tree = applyOp(tree, op, true);
+            } else {
+                for (int i = sorted.size() - 1; i >= 0; i--)
+                    tree = applyOp(tree, sorted.get(i), false);
+            }
+            return DataItem.wrap(TYPES, tree);
+        }
+
+        static Object applyOp(Object tree, Oplog op, boolean fwd) {
+            List<Object> p = new ArrayList<>(op.getPath());
+            switch (op.getKind()) {
+                case INSERT:
+                    return fwd ? setAt(tree, p, rootValue(op.getNewItem()))
+                            : dissocAt(tree, p);
+                case DELETE:
+                    return fwd ? dissocAt(tree, p)
+                            : setAt(tree, p, rootValue(op.getOldItem()));
+                case REPLACE:
+                    return setAt(tree, p,
+                            rootValue(fwd ? op.getNewItem() : op.getOldItem()));
+                default:
+                    throw new IllegalStateException("JUnit 桩不产生 DIFF op");
+            }
+        }
+
+        static Object setAt(Object tree, List<Object> p, Object value) {
+            return p.isEmpty() ? value : assocIn(tree, p, 0, value);
+        }
+
+        static Object assocIn(Object tree, List<Object> p, int i, Object value) {
+            if (i == p.size()) return value;
+            Object k = p.get(i);
+            Object child = tree == null ? null : RT.get(tree, k);
+            Object sub = assocIn(child, p, i + 1, value);
+            Object target = tree == null
+                    ? (k instanceof Number ? PersistentVector.EMPTY : PersistentArrayMap.EMPTY)
+                    : tree;
+            if (target instanceof IPersistentVector && k instanceof Number) {
+                int n = ((Number) k).intValue();
+                while (RT.count(target) < n)
+                    target = RT.assoc(target, RT.count(target), null);
+            }
+            return RT.assoc(target, k, sub);
+        }
+
+        static Object dissocAt(Object tree, List<Object> p) {
+            List<Object> pp = p.subList(0, p.size() - 1);
+            Object k = p.get(p.size() - 1);
+            Object parent = pp.isEmpty() ? tree : getIn(tree, pp);
+            Object changed;
+            if (parent instanceof IPersistentVector && k instanceof Number) {
+                changed = vecRemove((IPersistentVector) parent, ((Number) k).intValue());
+            } else {
+                changed = ((clojure.lang.IPersistentMap) parent).without(k);
+            }
+            return pp.isEmpty() ? changed : assocIn(tree, pp, 0, changed);
+        }
+
+        static Object getIn(Object tree, List<Object> p) {
+            Object cur = tree;
+            for (Object k : p) cur = cur == null ? null : RT.get(cur, k);
+            return cur;
+        }
+
+        static Object vecRemove(IPersistentVector v, int i) {
+            Object out = PersistentVector.EMPTY;
+            for (int j = 0; j < RT.count(v); j++)
+                if (j != i) out = RT.assoc(out, RT.count(out), RT.nth(v, j));
+            return out;
+        }
+
+        static int compareOps(Oplog a, Oplog b) {
+            List<Object> pa = new ArrayList<>(a.getPath()), pb = new ArrayList<>(b.getPath());
+            int d = Integer.compare(pa.size(), pb.size());
+            if (d != 0) return d;
+            int c = Integer.compare(category(a), category(b));
+            if (c != 0) return c;
+            int r = cmpPath(pa, pb);
+            return category(a) == 0 ? -r : r;
+        }
+
+        static int category(Oplog op) {
+            switch (op.getKind()) {
+                case DELETE: return 0;
+                case INSERT: return 2;
+                default: return 1;
+            }
+        }
+
+        static int cmpPath(List<Object> p, List<Object> q) {
+            int n = Math.min(p.size(), q.size());
+            for (int i = 0; i < n; i++) {
+                int c = String.valueOf(p.get(i)).compareTo(String.valueOf(q.get(i)));
+                if (c != 0) return c;
+            }
+            return Integer.compare(p.size(), q.size());
+        }
+    }
+
+    /** 夹具内部便利：交给 {@link JavaDiffKernel} 的纯 Java 应用器。 */
     static final class JavaDiffSpec {
-        /** 夹具内部便利：委托门面恢复的 Clojure 应用器，不自写第二份。 */
         static DataItem applyOps(List<Oplog> ops, boolean forward, DataItem base) {
-            DataItemDiff d = Databases.wrapDataItemDiff(TYPES, ops);
-            return (forward ? d : d.inverse()).apply(base);
+            return JavaDiffKernel.applyOps(ops, forward, base);
         }
     }
 
@@ -166,32 +384,32 @@ final class DBTestSupport {
                     .meta(meta == null ? DBLogMeta.empty() : meta).build();
         }
 
-        private DBCompactResult compact(Keyword id) {
+        private Result<DBCompactResult> compact(Keyword id) {
             St s = st(id);
             s.compactCalls.incrementAndGet();
-            return DBCompactResult.ok(0L, s.head,
+            return Result.success(new DBCompactResult(0L, s.head,
                     DBSnapshotPointer.memoryCheckpoint(s.checkpoint),
-                    makeLog(DBLog.Kind.COMPACT, s.head, DBLogMeta.empty()));
+                    makeLog(DBLog.Kind.COMPACT, s.head, DBLogMeta.empty())));
         }
 
-        @Override public DBDefineResult define(DBSpec spec) { return DBDefineResult.ok(); }
+        @Override public Result<DBDefineResult> define(DBSpec spec) { return Result.success(new DBDefineResult()); }
 
-        @Override public DBSpecResult spec(Keyword id) {
-            return DBSpecResult.ok(new DBSpec(id, TYPES, emptyMap()));
+        @Override public Result<DBSpecResult> spec(Keyword id) {
+            return Result.success(new DBSpecResult(new DBSpec(id, TYPES, emptyMap())));
         }
 
-        @Override public DBStateResult state(Keyword id) {
+        @Override public Result<DBStateResult> state(Keyword id) {
             St s = st(id);
             s.stateCalls.incrementAndGet();
-            if (s.failState) return DBStateResult.fail(new IllegalStateException("injected state"));
-            return DBStateResult.ok(s.current, s.head);
+            if (s.failState) return Result.failure(new IllegalStateException("injected state"));
+            return Result.success(new DBStateResult(s.current, s.head));
         }
 
-        @Override public DBDiffResult diff(Keyword id, DBSnapshotPointer from,
+        @Override public Result<DBDiffResult> diff(Keyword id, DBSnapshotPointer from,
                                           DBSnapshotPointer to) {
             St s = st(id);
             s.diffCalls.incrementAndGet();
-            if (s.failDiff) return DBDiffResult.fail(new IllegalStateException("injected diff"));
+            if (s.failDiff) return Result.failure(new IllegalStateException("injected diff"));
             List<DataDiff<DataItem>> steps = new ArrayList<>();
             List<List<Object>> touched = new ArrayList<>();
             List<CommitRec> snapshot;
@@ -202,24 +420,36 @@ final class DBTestSupport {
                         t -> JavaDiffSpec.applyOps(r.ops, false, t)));
                 for (Oplog op : r.ops) touched.add(op.getPath());
             }
-            return DBDiffResult.ok(new DBDiffSequence(from, to, steps, touched));
+            return Result.success(new DBDiffResult(new DBDiffSequence(from, to, steps, touched)));
         }
 
-        @Override public DBStatsResult pathStats(Keyword id, DBSnapshotPointer from,
+        @Override public Result<DBStatsResult> pathStats(Keyword id, DBSnapshotPointer from,
                                                 DBSnapshotPointer to) {
             St s = st(id);
             s.statsCalls.incrementAndGet();
-            return DBStatsResult.ok(new DBStats(s.commits.size(), 0L, 0L, 0L, 1L));
+            return Result.success(new DBStatsResult(new DBStats(s.commits.size(), 0L, 0L, 0L, 1L)));
         }
 
-        @Override public DBCommitResult commit(Keyword id, DBSnapshotPointer parent,
+        @Override public Result<DBCommitResult> commit(Keyword id, DBSnapshotPointer parent,
                                                DatabaseDiff diff, DBLogMeta meta) {
             // 履约面编码出口：ops 只在这里从接口取出（DatabaseDiff 是 DataItemDiff 子类型）
             List<Oplog> ops = diff.getOps();
+            // 消费终端履约：写盘等价动作完成（含失败）后归还 Session 交接的那份
+            Set<IDataOwnship> creds = DataOwnship.credentialsOf(ops);
+            try {
+                return commitBody(id, parent, diff, meta, ops);
+            } finally {
+                DataOwnship.releaseAll(creds);
+            }
+        }
+
+        private Result<DBCommitResult> commitBody(Keyword id, DBSnapshotPointer parent,
+                                          DatabaseDiff diff, DBLogMeta meta,
+                                          List<Oplog> ops) {
             St s = st(id);
             s.commitCalls.incrementAndGet();
             s.lastMeta = meta;
-            if (s.failCommit) return DBCommitResult.fail(new IllegalStateException("injected commit"));
+            if (s.failCommit) return Result.failure(new IllegalStateException("injected commit"));
             synchronized (s) {
                 CheckpointId cp = parent == null ? s.checkpoint : parent.getCheckpoint();
                 int n = s.commits.size() + 1;
@@ -229,16 +459,16 @@ final class DBTestSupport {
                 DBLog log = makeLog(DBLog.Kind.COMMIT, p, meta);
                 s.lastLog = log;
                 s.commits.add(new CommitRec(p, parent, new ArrayList<>(ops), log));
-                return DBCommitResult.ok(p, log);
+                return Result.success(new DBCommitResult(p, log));
             }
         }
 
-        @Override public DBCheckpointResult checkpoint(Keyword id, DBSnapshotPointer base,
+        @Override public Result<DBCheckpointResult> checkpoint(Keyword id, DBSnapshotPointer base,
                                                        DBLogMeta meta) {
             St s = st(id);
             s.checkpointCalls.incrementAndGet();
             if (meta == null || !meta.hasMessage()) {
-                return DBCheckpointResult.fail(new IllegalArgumentException("CHECKPOINT 必须有 message"));
+                return Result.failure(new IllegalArgumentException("CHECKPOINT 必须有 message"));
             }
             synchronized (s) {
                 CheckpointId cp = new CheckpointId(
@@ -249,11 +479,11 @@ final class DBTestSupport {
                 DBLog log = makeLog(DBLog.Kind.CHECKPOINT, s.head, meta);
                 s.lastLog = log;
                 s.commits.clear();
-                return DBCheckpointResult.ok(cp, s.head, log);
+                return Result.success(new DBCheckpointResult(cp, s.head, log));
             }
         }
 
-        @Override public DBHeadResult head(Keyword id, DBSnapshotPointer target) {
+        @Override public Result<DBHeadResult> head(Keyword id, DBSnapshotPointer target) {
             St s = st(id);
             synchronized (s) {
                 s.head = target;
@@ -268,41 +498,37 @@ final class DBTestSupport {
                 }
                 s.current = cur;
             }
-            return DBHeadResult.ok(target, makeLog(DBLog.Kind.HEAD, target, DBLogMeta.empty()));
+            return Result.success(new DBHeadResult(target, makeLog(DBLog.Kind.HEAD, target, DBLogMeta.empty())));
         }
 
-        @Override public DBCompactResult discardCheckpointSubtree(
+        @Override public Result<DBCompactResult> discardCheckpointSubtree(
                 Keyword id, DBSnapshotPointer checkpoint) { return compact(id); }
-        @Override public DBCompactResult linearizeHistory(Keyword id) { return compact(id); }
-        @Override public DBCompactResult foldHistory(Keyword id) { return compact(id); }
-        @Override public DBCompactResult discardBeforeHead(Keyword id) { return compact(id); }
-        @Override public DBCompactResult discardBeforeHeadCheckpoint(Keyword id) { return compact(id); }
-        @Override public DBCompactResult rebuildHeadCheckpoint(Keyword id) { return compact(id); }
-        @Override public DBCompactResult mergeCommits(
+        @Override public Result<DBCompactResult> linearizeHistory(Keyword id) { return compact(id); }
+        @Override public Result<DBCompactResult> foldHistory(Keyword id) { return compact(id); }
+        @Override public Result<DBCompactResult> discardBeforeHead(Keyword id) { return compact(id); }
+        @Override public Result<DBCompactResult> discardBeforeHeadCheckpoint(Keyword id) { return compact(id); }
+        @Override public Result<DBCompactResult> rebuildHeadCheckpoint(Keyword id) { return compact(id); }
+        @Override public Result<DBCompactResult> mergeCommits(
                 Keyword id, DBSnapshotPointer from, DBSnapshotPointer to) {
             st(id).mergeCalls.incrementAndGet();
             return compact(id);
         }
-        @Override public DBCompactResult moveCheckpoint(
+        @Override public Result<DBCompactResult> moveCheckpoint(
                 Keyword id, DBSnapshotPointer checkpoint, long offset) { return compact(id); }
-        @Override public DBCompactResult discardCheckpointCommits(
+        @Override public Result<DBCompactResult> discardCheckpointCommits(
                 Keyword id, DBSnapshotPointer checkpoint) { return compact(id); }
 
-        @Override public DBHistoryResult history(Keyword id) {
+        @Override public Result<DBHistoryResult> history(Keyword id) {
             St s = st(id);
             List<DBCommitNode> nodes = new ArrayList<>();
             synchronized (s) {
                 for (CommitRec r : s.commits) {
                     CommitId parent = r.parent == null ? null : r.parent.getCommit();
                     nodes.add(new DBCommitNode(r.pointer.getCheckpoint(),
-                            r.pointer.getCommit(), parent,
-                            DataDiff.create(
-                                    t -> JavaDiffSpec.applyOps(r.ops, true, t),
-                                    t -> JavaDiffSpec.applyOps(r.ops, false, t)),
-                            r.pointer.getSha()));
+                            r.pointer.getCommit(), parent, r.pointer.getSha()));
                 }
-                return DBHistoryResult.ok(new DBHistoryForest(
-                        new ArrayList<>(s.checkpoints), nodes, s.head));
+                return Result.success(new DBHistoryResult(new DBHistoryForest(
+                        new ArrayList<>(s.checkpoints), nodes, s.head)));
             }
         }
     }

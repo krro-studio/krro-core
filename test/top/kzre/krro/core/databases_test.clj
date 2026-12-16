@@ -7,7 +7,8 @@
        \"(require 'top.kzre.krro.core.databases-test)(clojure.test/run-tests 'top.kzre.krro.core.databases-test)\""
   (:require [clojure.test :refer :all]
             [top.kzre.krro.core.data])
-  (:import [top.kzre.krro.core.data DataItem DataItemDiff DatabaseDiff DataTypeRegistry
+  (:import [top.kzre.krro.core.util Result]
+            [top.kzre.krro.core.data DataItem DataItemDiff DatabaseDiff DataTypeRegistry
             Databases Databases$DatabaseDiffSpec DBDefineResult DBSpecResult
             CheckpointId CommitId DBSnapshotPointer
             DBStateResult DBDiffResult DBStatsResult DBHeadResult
@@ -15,6 +16,8 @@
             DBCheckpointResult DBLog DBLog$Kind DBLogMeta
             DBCompactResult DBHeadCheckpointProtectedException DBSession
             DBManager IProxy DBPathStatus DBPathVerdictCache]))
+
+(defn- payload [r] (.get ^java.util.Optional (.getValue r)))
 
 (def ^:private types (DataTypeRegistry. []))
 (def ^:private old-tree {:a [1 2 3], :b {:x 1}})
@@ -140,35 +143,35 @@
     (is (false? (.isPresent (Databases/expect nil String))))))
 
 ;; ══════════════════════════════════════════
-;; DBManager 结果类：唯一定义、无泛型、不返回裸数据
+;; Result 容器 + 载荷数据类：容器直接暴露，三态不在数据类里重复
 ;; ══════════════════════════════════════════
 
-(deftest dbmanager-result-classes
+(deftest result-container-and-payload-data-classes
   (let [e (IllegalStateException. "boom")]
-    (is (true? (.isSuccess (DBDefineResult/ok))))
-    (is (identical? e (.getError (DBDefineResult/fail e))))
-    (is (true? (.isSuccess (DBStateResult/ok nil nil))))
-    (is (true? (.isSuccess (DBDiffResult/ok nil))))
-    (is (true? (.isSuccess (DBStatsResult/ok nil))))
-    (is (true? (.isSuccess (DBHeadResult/ok nil nil))))
-    (let [r (DBCompactResult/ok 7 nil root-ptr nil)]
+    (is (true? (.isSuccess (Result/success (DBDefineResult. )))))
+    (is (identical? e (.getException (Result/failure e))))
+    (is (true? (.isSuccess (Result/success (DBStateResult. nil nil)))))
+    (is (true? (.isSuccess (Result/success (DBDiffResult. nil)))))
+    (is (true? (.isSuccess (Result/success (DBStatsResult. nil)))))
+    (is (true? (.isSuccess (Result/success (DBHeadResult. nil nil)))))
+    (let [r (Result/success (DBCompactResult. 7 nil root-ptr nil))]
       (is (true? (.isSuccess r)))
-      (is (= 7 (.getPrunedCount r)))
-      (is (= root-ptr (.getKeptCheckpoint r))))
-    (is (identical? e (.getError (DBCompactResult/fail e))))
-    (is (true? (.isSuccess (DBHistoryResult/ok nil))))
-    (is (true? (.isSuccess (DBUpdateResult/ok nil))))
-    (is (identical? e (.getError (DBJumpResult/fail e))))
-    (is (true? (.isSuccess (DBCommitResult/ok nil nil))))
-    (is (identical? e (.getError (DBCheckpointResult/fail e))))
-    (is (true? (.isSuccess (DBSpecResult/ok nil))))
+      (is (= 7 (.getPrunedCount (payload r))))
+      (is (= root-ptr (.getKeptCheckpoint (payload r)))))
+    (is (identical? e (.getException (Result/failure e))))
+    (is (true? (.isSuccess (Result/success (DBHistoryResult. nil)))))
+    (is (true? (.isSuccess (Result/success (DBUpdateResult. nil)))))
+    (is (identical? e (.getException (Result/failure e))))
+    (is (true? (.isSuccess (Result/success (DBCommitResult. nil nil)))))
+    (is (identical? e (.getException (Result/failure e))))
+    (is (true? (.isSuccess (Result/success (DBSpecResult. nil)))))
     (is (= 0 (count (.getClasses
                      (clojure.lang.RT/classForName "top.kzre.krro.core.data.DBManager")))))
     (testing "checkpoint 会改头指针：结果必须带新 head，不只是归档字节"
       (is (some? (.getMethod DBCheckpointResult "getHead" (make-array Class 0))))
-      (let [r (DBCheckpointResult/ok (CheckpointId. 9) root-ptr nil)]
-        (is (= (CheckpointId. 9) (.getCheckpoint r)))
-        (is (= root-ptr (.getHead r)))))
+      (let [r (Result/success (DBCheckpointResult. (CheckpointId. 9) root-ptr nil))]
+        (is (= (CheckpointId. 9) (.getCheckpoint (payload r))))
+        (is (= root-ptr (.getHead (payload r))))))
     (let [ms (.getDeclaredMethods (clojure.lang.RT/classForName
                                     "top.kzre.krro.core.data.DBManager"))
           names (set (map #(.getName %) ms))]
@@ -186,16 +189,17 @@
             rets (map #(.getReturnType %)
                       (filter #(contains? compact-names (.getName %)) ms))]
         (is (= 9 (count rets)))
-        (is (= #{DBCompactResult} (set rets)) "九个整理方法共用唯一结果类")
-        (is (every? #(= DBCompactResult (.getReturnType %))
+        (is (= #{Result} (set rets)) "九个整理方法共用唯一 Result 容器 + 同一载荷数据类")
+        (is (every? #(= Result (.getReturnType %))
                     (filter #(contains? compact-names (.getName %)) ms)))
         (doseq [n ["pruneAllFromHead" "pruneCheckpointSubtree" "linearizeFromHead"
                    "collapseHeadChain" "collapseToHeadCheckpoint" "pruneWindow"
                    "pruneOrphans" "keepCheckpoints" "pruneSideBranches"
                    "pruneToHeadCheckpoint"]]
           (is (not (contains? names n)) "旧规范 / 策略性 API 不应在接口上"))
-        (is (every? #(re-find #"\.DB\w+Result$" (.getName %)) rets))))
-    (testing "12 个结果类都是顶层文件、DB 前缀、无泛型"
+        (is (every? #(= "top.kzre.krro.core.util.Result" (.getName %)) rets)
+            "返回类型就是容器本身，不是包在外面的结果类")))
+    (testing "12 个载荷数据类：顶层文件、DB 前缀、无泛型、无嵌套类"
       (doseq [n ["DBSpecResult" "DBDefineResult" "DBStateResult"
                  "DBDiffResult" "DBStatsResult" "DBHeadResult"
                  "DBHistoryResult" "DBJumpResult" "DBCommitResult"
@@ -203,7 +207,25 @@
                  "DBCompactResult"]]
         (let [c (clojure.lang.RT/classForName (str "top.kzre.krro.core.data." n))]
           (is (= 0 (count (.getTypeParameters c))))
-          (is (= 0 (count (.getClasses c)))))))))
+          (is (= 0 (count (.getClasses c))))
+          (is (> (count (.getConstructors c)) 0) "载荷数据类有公开构造器"))))))
+  (testing "Result 容器直接承载三态，数据类不转发"
+    (let [e (IllegalStateException. "boom")
+          ok (Result/success (DBDefineResult.))
+          bad (Result/failure e)]
+      (is (true? (.isSuccess ok)))
+      (is (false? (.isFailure ok)))
+      (is (true? (.isPresent (.getValue ok))))
+      (is (nil? (.getException ok)))
+      (is (false? (.isSuccess bad)))
+      (is (true? (.isFailure bad)))
+      (is (false? (.isPresent (.getValue bad))) "失败态载荷不可观测")
+      (is (identical? e (.getException bad)))
+      (is (nil? (.getException (Result/failure nil))) "失败但不带异常是合法态")
+      (doseq [c [DBDefineResult DBUpdateResult DBCompactResult]]
+        (doseq [n ["isSuccess" "getError" "getException" "ok" "fail" "noChange"]]
+          (is (empty? (filter #(= n (.getName %)) (.getDeclaredMethods c)))
+              (str (.getSimpleName c) " 不该自带三态或工厂: " n))))))
 
 (deftest path-change-verdict-contract-shape
   (let [ms (.getMethods DBSession)
@@ -211,7 +233,7 @@
         pc (first (filter #(= "pathChanged" (.getName %)) ms))]
     (is (contains? names "pathChanged"))
     (is (= DBPathStatus (.getReturnType pc))
-        "直接返回枚举，不套结果类")
+        "直接返回枚举，不套 Result 容器")
     (is (= 2 (count (.getParameterTypes pc))))
     (is (= [DBPathStatus/UNCHANGED DBPathStatus/CHANGED DBPathStatus/UNKNOWN]
            (vec (DBPathStatus/values))))
@@ -226,11 +248,11 @@
 
 (deftest head-checkpoint-protection-is-a-result-error
   (let [x (DBHeadCheckpointProtectedException. root-ptr root-ptr)
-        r (DBCompactResult/fail x)]
-    (is (false? (.isSuccess r)) "保护拒绝由结果类携带错误信息，不抛异常")
-    (is (identical? x (.getError r)))
-    (is (= root-ptr (.getHead ^DBHeadCheckpointProtectedException (.getError r))))
-    (is (= root-ptr (.getSpecified ^DBHeadCheckpointProtectedException (.getError r))))
+        r (Result/failure x)]
+    (is (false? (.isSuccess r)) "保护拒绝由 Result 容器携带异常，不抛异常")
+    (is (identical? x (.getException r)))
+    (is (= root-ptr (.getHead ^DBHeadCheckpointProtectedException (.getException r))))
+    (is (= root-ptr (.getSpecified ^DBHeadCheckpointProtectedException (.getException r))))
     (is (.contains (.getMessage x) "受保护"))))
 
 
@@ -254,11 +276,11 @@
       (is (some? (.getMethod c "getLog" (make-array Class 0)))))
     (let [log (-> (DBLog/builder) (.pointer root-ptr)
                   (.kind DBLog$Kind/COMPACT) (.meta (DBLogMeta/of "m" "e" "u")) .build)]
-      (is (identical? log (.getLog (DBCompactResult/ok 1 root-ptr root-ptr log))))
-      (is (identical? log (.getLog (DBHeadResult/ok root-ptr log))))
-      (is (identical? log (.getLog (DBCommitResult/ok root-ptr log))))
-      (is (identical? log (.getLog (DBCheckpointResult/ok cp0 root-ptr log))))
-      (is (nil? (.getLog (DBCompactResult/fail (IllegalStateException. "x")))))))
+      (is (identical? log (.getLog (payload (Result/success (DBCompactResult. 1 root-ptr root-ptr log))))))
+      (is (identical? log (.getLog (payload (Result/success (DBHeadResult. root-ptr log))))))
+      (is (identical? log (.getLog (payload (Result/success (DBCommitResult. root-ptr log))))))
+      (is (identical? log (.getLog (payload (Result/success (DBCheckpointResult. cp0 root-ptr log))))))
+      (is (false? (.isPresent (.getValue (Result/failure (IllegalStateException. "x"))))))))
   (testing "commit / checkpoint 收 DBLogMeta，不散落字段"
     (doseq [[n want] [["commit" 4] ["checkpoint" 3]]
             :let [ms (filter #(= n (.getName %))
@@ -273,10 +295,10 @@
       (is (contains? names "jump"))
       (is (not (contains? names "checkout")))
       (let [j (first (filter #(= "jump" (.getName %)) (.getDeclaredMethods DBSession)))]
-        (is (= DBJumpResult (.getReturnType j))))
+        (is (= Result (.getReturnType j))))
       (let [c (filter #(= "commit" (.getName %)) (.getDeclaredMethods DBSession))]
         (is (= 2 (count c)))
-        (is (every? #(= DBUpdateResult (.getReturnType %)) c))
+        (is (every? #(= Result (.getReturnType %)) c))
         (is (some #(= [DBSnapshotPointer DataItem DBLogMeta]
                       (vec (.getParameterTypes %))) c))))))
 

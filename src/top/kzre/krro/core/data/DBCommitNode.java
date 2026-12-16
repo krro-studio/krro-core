@@ -1,10 +1,17 @@
 package top.kzre.krro.core.data;
 
 /**
- * 历史树林里的一个 <b>Commit 节点，同时也是一条有向边</b>：
- * {@code parent → commit}，边的载荷是 {@link DataDiff}。
+ * 历史树林里的一个 <b>Commit 审计节点，同时也是一条有向边</b>：
+ * {@code parent → commit}。<b>边不带载荷</b>：本类只描述「哪次提交接在
+ * 哪次提交之后」的拓扑与指针可靠性，是审计信息，<b>不含 {@link DataDiff}
+ * 这类实际业务对象</b>。
  *
- * <p><b>五个字段怎么定位一条边</b>：
+ * <p>实际的差分载荷只由 {@link DBManager#diff} 交付的
+ * {@link DBDiffSequence#getSteps()} 携带（迁移序列，业务对象，需要读盘与
+ * 所有权交接）；{@link DBManager#history} / {@link DBSession#log()} 是
+ * 审计查询，只给树林快照，不物化、不移交任何 {@code DataDiff}。
+ *
+ * <p><b>四个字段怎么定位一条边</b>：
  * <table border="1">
  *   <tr><th>字段</th><th>在边里的角色</th></tr>
  *   <tr><td>{@code checkpoint}</td><td>命名空间。这份 Commit 属于哪个
@@ -17,9 +24,6 @@ package top.kzre.krro.core.data;
  *       （见 {@link DBSnapshotPointer#isCheckpoint()}）。基线位置本身不是
  *       节点、不在 {@link DBHistoryForest#getNodes()} 里，
  *       <b>不需要伪造一次空提交当哨兵</b>。</td></tr>
- *   <tr><td>{@code diff}</td><td>边的载荷：{@code diff.apply(t)} 把父状态
- *       {@code t} 变到本节点状态，{@code diff.undo(t)} 反向回到父状态。
- *       <b>单向 step 的重建只走这一条边</b>，不顺序重放整个历史。</td></tr>
  *   <tr><td>{@code sha}</td><td>本节点可靠指针的 SHA；可空表示尚未获得
  *       可靠指针，只是内存态指针。</td></tr>
  * </table>
@@ -38,15 +42,12 @@ public final class DBCommitNode {
     private final CheckpointId checkpoint;
     private final CommitId commit;
     private final CommitId parent;
-    private final DataDiff<DataItem> diff;
     private final String sha;
 
-    public DBCommitNode(CheckpointId checkpoint, CommitId commit, CommitId parent,
-                        DataDiff<DataItem> diff, String sha) {
+    public DBCommitNode(CheckpointId checkpoint, CommitId commit, CommitId parent, String sha) {
         this.checkpoint = checkpoint;
         this.commit = commit;
         this.parent = parent;
-        this.diff = diff;
         this.sha = sha;
     }
 
@@ -56,8 +57,6 @@ public final class DBCommitNode {
     public CommitId getCommit() { return commit; }
     /** 边的起点：父 Commit id；null = 起点为 CHECKPOINT 基线位置（首批 Commit）。 */
     public CommitId getParent() { return parent; }
-    /** 边的载荷：apply 前进、undo 后退。 */
-    public DataDiff<DataItem> getDiff() { return diff; }
     /** 本节点 SHA；null 表示不可靠内存指针。 */
     public String getSha() { return sha; }
 

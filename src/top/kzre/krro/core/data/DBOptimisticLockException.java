@@ -5,7 +5,7 @@ package top.kzre.krro.core.data;
  * 某个实例基于旧 {@link DBSnapshotPointer} 算出的新态在 CAS 提交时已被
  * 别的实例抢先推进。
  *
- * <p>作为对应结果类的 {@code error} 载荷返回，不向外抛；调用方读到
+ * <p>作为 {@code Result.failure(...)} 的异常载荷返回，不向外抛；调用方读到
  * {@code isSuccess() == false} 后经 {@code head()} / {@code state()} 重取
  * 指针再试。定位全部走显式指针，不再用裸 version。
  */

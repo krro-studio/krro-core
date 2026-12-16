@@ -16,14 +16,21 @@ import java.util.List;
  *
  * <p>{@link #getOldItem()} / {@link #getNewItem()} 是顶层的 {@link DataItem}：
  * 标量由 {@code EDN_SCALAR} 标注、类型化实例由 {@code INSTANCE} 承载，容器项由
- * {@code MAP} / {@code VECTOR} 标注，其内部子项是合法值（裸标量糖、
- * {@code DataItem} 的 INSTANCE 叶子或 Clojure 持久化容器糖），
- * 由 db 侧 `DBCodecV1` 运行时分派编解码，不强制每个子项都是 DataItem。
+ * {@code MAP} / {@code VECTOR} 标注，其内部子项一律是裸值（裸标量糖、
+ * 裸类型化实例 / {@code IProxy}、Clojure 持久化容器糖），
+ * 由 db 侧 `DBCodecV1` 运行时分派编解码：INSTANCE 段在写盘时包装、读盘时
+ * 解包，不把 {@code DataItem} 壳带回内存态。
  *
- * <p>DIFF 直接持有 {@link DataDiff} 内存对象：应用时走 apply/undo，不做字节往返。
+ * <p>DIFF 直接持有<b>非空</b>的 {@link DataDiff} 内存对象：应用时走 apply/undo，
+ * 不做字节往返。{@code IDataType.diff} 返回 {@code DataDiff.empty()} 时，
+ * 无变化表达为零条 op，{@link #diff} 在构造边界直接拒绝空载荷。
  * {@link #getTypeKey()} 仅为落盘序列化标识；落盘时按它找回 IDataType，由
  * {@code IDataType.writeDiff(OutputStream, DataDiff)} 写入物理流，读盘时由
  * {@code readDiff(InputStream)} 还原。于是内存态与盘形态分离。
+ *
+ * <p><b>所有权边界</b>：{@link #getOldItem()} / {@link #getNewItem()} 的
+ * INSTANCE 载荷就是数据「通过 diff 或写入磁盘离开管理」的那几层，也是
+ * {@link IDataOwnship} 交接与归还的唯一遍历面——O(ops)，不是 O(值树)。
  */
 public final class Oplog {
 
@@ -57,6 +64,9 @@ public final class Oplog {
     }
 
     public static Oplog diff(List<Object> path, Keyword typeKey, DataDiff<?> diff) {
+        // 无变化只表达为零条 op，不允许包装成一条空 DIFF op 占盘。
+        if (diff == null || diff.isEmpty())
+            throw new IllegalArgumentException("DIFF op 不允许无变化载荷: 无变化应表达为零条 op");
         return new Oplog(Kind.DIFF, path, null, null, typeKey, diff);
     }
 

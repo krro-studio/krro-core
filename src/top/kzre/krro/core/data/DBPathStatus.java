@@ -11,7 +11,7 @@ package top.kzre.krro.core.data;
  *
  * <p>{@link #UNKNOWN} 是<b>能力边界，不是失败</b>：观测点不可靠、跨
  * CHECKPOINT、或 DBManager 不提供该段的路径元数据时出现。它不进
- * 不套结果类、不附带步数或 error：刷盘失败、参数非法、查询失败乃至
+ * 不套 Result 容器、不附带步数或异常：刷盘失败、参数非法、查询失败乃至
  * 内部异常统一由本态承担，调用方必须按 {@code CHANGED} 处理（重新物化），
  * 把它当成 {@code UNCHANGED} 就是静默脏数据。
  */
