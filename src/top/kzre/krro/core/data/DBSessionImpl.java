@@ -124,7 +124,7 @@ final class DBSessionImpl implements DBSession {
         DataItemDiff fwd = forwardIsApply ? d : d.inverse();
         DataItemDiff bwd = forwardIsApply ? d.inverse() : d;
         // 复合 diff 携带 ops 里两类凭据：缓存淘汰时一次归还，不按出现次数重复
-        return DataDiff.create(fwd::apply, bwd::apply,
+        return DataDiff.create(fwd, bwd,
                 DataOwnship.credentialsOf(fwd.getOps()));
     }
 
@@ -165,7 +165,7 @@ final class DBSessionImpl implements DBSession {
     private void maybeAutoPrune(DBSnapshotPointer newPointer) {
         if (!flyweight.isAutoPrune()) return;
         int size = flyweight.getMaxDiffCacheSize();
-        int threshold = size < 1 ? 1 : size;      // 近似目标，非契约
+        int threshold = Math.max(size, 1);      // 近似目标，非契约
         if (flyweight.pruneFrom() == null) flyweight.setPruneFrom(newPointer);
         if (flyweight.noteCommitForPrune() < threshold) return;
         final DBSnapshotPointer from = flyweight.pruneFrom();

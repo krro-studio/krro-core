@@ -24,7 +24,8 @@
    因此不再走 getter / setter：每个 dbid 由 reg-db 持有唯一一个 DBSession，
    并配一条 chan 64 + go-loop 的**串行事件流**。串行化是本实例内乐观锁成立
    的前提——从 .state 读观测点到 .commit 之间不会被同实例的其他事件推进；
-   外部（手动 Databases/get() 操作、其他实例）造成的冲突走有界重试整事件。
+   外部（其他 Session 实例、存储层重放）造成的冲突走有界重试整事件；
+   门面的 get() 不对外暴露，用户拿不到存储层句柄。
 
    冲突重试重读 .state、重放 handler，副作用只在成功那一次发出，绝不重复发。
 
@@ -32,11 +33,14 @@
 
    handler、path 拦截器、订阅看到的都是 Clojure 持久化值树（map/vector +
    裸叶子），与旧 ns 完全一致：**DataItem 是对用户不可见的封闭承载**，
-   只在为 diff 准备的必要时刻由 ->item 包一次顶层。转换直接调 core 的
-   公开值树边界 var（->data-item / value->data），不取 Var、不重写一份。
-   core 只做 O(1) 顶层分派：不递归、不重建、不物化 IProxy 叶子；子项的
-   形态判定 / INSTANCE 包装 / 合法性校验由 Kotlin 编解码标准在写盘遍历
-   时零开销承担，顶层非法值直接抛，不由框架替用户修补。
+   只在 .commit 边界直接调 `DataItem/wrap` 包一次顶层，并把该 dbid 的
+   `DataTypeRegistry` 递进去（实例须命中注册集才包成 INSTANCE）——判据
+   全是 Java 类型，故实现在封闭值类，不跨 Clojure Var。拆壳只是
+   `(if (instance? DataItem v) (.getData ^DataItem v) v)` 一行，直接内联在
+   两处读取点，不留函数、不留公开 var。`DataItem/wrap` 只做 O(1) 顶层分派：
+   不递归、不重建、不物化 IProxy 叶子；子项的形态判定 / INSTANCE 包装与
+   解包 / 合法性校验由 Kotlin 编解码标准在写盘读盘遍历时零开销承担，顶层非法值直接
+   抛，不由框架替用户修补。
 
    ## :co 异步分支：显式拒绝 db 提交，副作用并发执行
 
@@ -68,16 +72,20 @@
    底层响应式原语使用 top.kzre.krro.core.util.signal。"
   (:require
     [clojure.core.async :as async :refer [<! chan close! go go-loop]]
-    [top.kzre.krro.core.data :as d]
+    [top.kzre.krro.core.data]
     [top.kzre.krro.core.message :as msg]
     [top.kzre.krro.core.util.signal :as sig]
     [top.kzre.krro.core.variable :as variable])
-  (:import [top.kzre.krro.core.data DataItem DataTypeRegistry Databases DBSession
-            DBLogMeta DBUpdateResult DBOptimisticLockException]))
+  (:import [top.kzre.krro.core.data DataItem Databases DBSession
+            DBLogMeta DBOptimisticLockException]
+           [top.kzre.krro.core.util Result]))
 
-;; require top.kzre.krro.core.data：值树边界的两个公开 var（->data-item /
-;; value->data）与 Clojure 求值内核都在该 ns，Databases 门面只静态取 Var
-;; 并 invoke、不加载 ns；本 ns 的 :require 就是调用方负责加载的那一处。
+;; require top.kzre.krro.core.data：Clojure 求值内核在该 ns，Databases
+;; 门面只静态取两个 RT Var 并 invoke、不加载 ns；本 ns 的 :require 就是
+;; 调用方负责加载的那一处。顶层包装由 DataItem.wrap(registry, data) 提供，
+;; registry 在 reg-db 时经 session 自己的 getSpec() 取一次并随 session
+;; 存下；拆壳只是内联的一行，都不依赖这个 ns 的 Var，也不碰 DBManager：
+;; 门面的 get() 是包内装配入口，用户必须总是通过 Session 操作。
 
 (declare subscribe execute-fx invalidate-db-signal process-event dispatch start-co! report-failure!)
 
@@ -96,26 +104,12 @@
 (def ^:private max-commit-retries 3)
 
 ;; ═══════════════════════════════════════
-;; 值树边界（直接调 core 公开 var，不重写转换）
-;; ═══════════════════════════════════════
-
-(defn- ->clj
-  "顶层封闭 DataItem → Clojure 展示值树。直接调 core 的公开 value->data：
-   它**只拆最外一层壳**（包装只在 path 根），载荷本身就是实现方直接
-   构造的 Clojure 持久化值树，内部的 DataItem INSTANCE 叶子是值形态、
-   原样保留。对展开态幂等，不会因用户值树里出现裸叶子而抛异常。"
-  [v]
-  (if (instance? DataItem v)
-    (.getData ^DataItem v)
-    v))
-
-;; ═══════════════════════════════════════
 ;; Signal 适配层
 ;; ═══════════════════════════════════════
 
 (defn- get-db-root-signal
   "获取或创建 db 根 signal。getter 只读 DBSession 内存态（提交返回即已
-   推进），再经值树边界展开成 Clojure 值树。Signal 未实现 IObj，元信息
+   推进），只拆最外一层 DataItem 壳。Signal 未实现 IObj，元信息
    保存在 db-root-signals / signal-cache 的 key 中。"
   [dbid]
   (let [cache-key [dbid :root]
@@ -126,7 +120,9 @@
             _ (when-not session
                 (throw (ex-info (str "Session not found for dbid " dbid)
                                 {:dbid dbid})))
-            s (sig/source (fn [] (->clj (.getCurrent (.state session)))))]
+            s (sig/source
+                (fn [] (let [c (.getCurrent (.state session))]
+                         (if (instance? DataItem c) (.getData ^DataItem c) c))))]
         (swap! db-root-signals assoc dbid s)
         (swap! signal-cache assoc cache-key s)
         s))))
@@ -268,6 +264,9 @@
   (when (get @sessions dbid)
     (throw (ex-info (str "DB already registered: " dbid) {:dbid dbid})))
   (let [session    (Databases/createSession dbid)
+        ;; 顶层包装要判实例是否命中注册集：定义元数据由 session 自己给
+        ;; （不是存储层句柄），reg-db 取一次随 session 存下，不重复查。
+        types      (.getTypes (.getSpec session))
         event-chan (chan 64)
         done-chan  (chan)
         stop-loop  (go-loop []
@@ -283,7 +282,7 @@
                          (recur))
                          (close! done-chan)))]
     (swap! sessions assoc dbid
-           {:session session :event-chan event-chan
+           {:session session :types types :event-chan event-chan
             :stop-loop stop-loop :done-chan done-chan})
     #(do
        (close! event-chan)
@@ -340,7 +339,8 @@
         _ (when-not session
             (throw (ex-info (str "Session not found for " dbid) {:dbid dbid})))
         mem     (.state session)
-        db      (->clj (.getCurrent mem))
+        db      (let [c (.getCurrent mem)]
+                  (if (instance? DataItem c) (.getData ^DataItem c) c))
         pointer (.getPointer mem)]
     {:coeffects {:db db, :original-db db,
                  :pointer pointer, :event event-v, :dbid dbid}
@@ -426,13 +426,13 @@
 
    base 是乐观锁读点（不是任意基点、不是分支起点）：来自本次事件的
    .state.getPointer()。返回 [:committed] / [:no-change] / [:conflict e] /
-   [:error e]；DBUpdateResult 的三态由 isSuccess + getError 判别——
-   noChange 是「失败但不是异常」（error 为 null），冲突按 error 类型区分。
+   [:error e]；Result 容器的三态由 isSuccess + getException 判别——
+   noChange 是 Result.failure(null)：失败但不携带异常，冲突按异常类型区分。
 
    effects 里没有 :db 时不提交（纯副作用事件），不能把 nil 当成新状态。
    :co 完全不进本函数——它的副作用在 co 线程直接执行，没有提交路径。"
   [dbid ctx]
-  (let [{:keys [session]} (get @sessions dbid)
+  (let [{:keys [session types]} (get @sessions dbid)
         _ (when-not session
             (throw (ex-info (str "Session gone for " dbid) {:dbid dbid})))
         effects (:effects ctx)
@@ -442,18 +442,14 @@
         meta    (or (:meta effects) (DBLogMeta/empty))]
     (if (= db absent)
       [:no-change]
-      (let [^DBUpdateResult r (.commit session pointer
-                                       (DataItem/wrap
-                                         (-> (Databases/get)
-                                             (.spec dbid)
-                                             (.getSpec)
-                                             (.getTypes)) db) meta)]
+      (let [^Result r (.commit session pointer
+                                       (DataItem/wrap types db) meta)]
         (cond
           (.isSuccess r) [:committed]
-          (nil? (.getError r)) [:no-change]
-          (instance? DBOptimisticLockException (.getError r))
-          [:conflict (.getError r)]
-          :else [:error (.getError r)])))))
+          (nil? (.getException r)) [:no-change]
+          (instance? DBOptimisticLockException (.getException r))
+          [:conflict (.getException r)]
+          :else [:error (.getException r)])))))
 
 (defn- run-once
   "普通事件重放一次：读新鲜观测点 → 拦截器 / handler → 提交，返回
