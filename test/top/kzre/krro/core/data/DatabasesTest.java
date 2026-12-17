@@ -497,6 +497,38 @@ class DatabasesTest {
         }
     }
 
+    @Test void chainBreakFallsToNearestHealthyAncestorWithoutForcedRecovery() {
+        FakeDBManager m = manager();
+        Keyword id = Keyword.intern("recovery.chain");
+        // okAnchors 按「距离 HEAD 由近到远」排：最近完好祖先 / 基线 / 其他 cp
+        DBSnapshotPointer nearest = DBSnapshotPointer.reliable(
+                new CheckpointId(0L), new CommitId(9L), "sha-9");
+        DBSnapshotPointer baseline = DBSnapshotPointer.memoryCheckpoint(new CheckpointId(0L));
+        DBSnapshotPointer other = DBSnapshotPointer.reliableCheckpoint(new CheckpointId(1L), "cp-sha");
+        List<DBSnapshotPointer> anchors = new ArrayList<>();
+        anchors.add(nearest);
+        anchors.add(baseline);
+        anchors.add(other);
+        m.st(id).failState = true;
+        m.report = new DBVerifyReport(id,
+                Collections.singletonList(node(DBNodeStatus.Kind.COMMIT, false,
+                        DBCorruptReason.COMMIT_CHAIN_BROKEN)),
+                anchors, nearest);
+        int before = m.recoverCalls;
+        try {
+            Result<DBSession> r = Databases.createSession(id);
+            assertTrue(r.isSuccess(),
+                    "历史链断裂有最近完好祖先：bootstrap 落点进去，不进强制恢复流程");
+            opened.add(r.getValue().get());
+            assertEquals(nearest, m.lastRecoverTarget,
+                    "落点必须是距离 HEAD 最近的完好祖先，不是 okAnchors 末位");
+            assertEquals(before + 1, m.recoverCalls, "框架内部自动重写一次 HEAD");
+        } finally {
+            m.report = null;
+            m.st(id).failState = false;
+        }
+    }
+
     @Test void nonFatalDamageIsReportedButDoesNotStopSessionCreation() {
         FakeDBManager m = manager();
         Keyword id = Keyword.intern("recovery.nonfatal");

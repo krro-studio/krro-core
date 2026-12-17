@@ -264,18 +264,19 @@
   (when (get @sessions dbid)
     (throw (ex-info (str "DB already registered: " dbid) {:dbid dbid})))
   (let [^Result created (Databases/createSession dbid)]
-    ;; Ⅲ 档：createSession 失败即磁盘损坏，reframe 抛异常、强行中断注册。
+    ;; Ⅲ 档：没有任何 bootstrap 落点才失败，reframe 抛异常、强行中断注册。
     ;; 不 swap! sessions、不建 chan / go-loop、不返回 disposer；上层
     ;; instanceof 读 reason，走 Databases/verify → recover 强制恢复流程。
+    ;; 历史链断裂等只要能落到最近完好祖先就返回 success，不进这条路径。
     (when (.isFailure created)
       (let [cause  (.getException created)
             reason (when (instance? DBStorageCorruptException cause)
                      (.getReason ^DBStorageCorruptException cause))]
-        (throw (ex-info (str "DB 创建失败（磁盘损坏，需走强制恢复流程）: " dbid)
+        (throw (ex-info (str "DB 创建失败（无 bootstrap 落点，需走强制恢复流程）: " dbid)
                         {:dbid dbid :cause cause :reason reason}))))
-    ;; Ⅰ 档加载期自愈 / Ⅱ 档带病加载都返回 success，降级事实由 Java 侧
+    ;; Ⅰ 档 bootstrap 落点 / Ⅱ 档带病加载都返回 success，降级事实由 Java 侧
     ;; msg/error 持久通知，这里正常注册、不重复上报。
-    (let [^DBSession session    (-> created .getValue .get)
+    (let [session    (-> created .getValue .get)
         ;; 顶层包装要判实例是否命中注册集：定义元数据由 session 自己给
         ;; （不是存储层句柄），reg-db 取一次随 session 存下，不重复查。
         types      (.getTypes (.getSpec session))

@@ -305,7 +305,9 @@ public final class Databases {
         if (m.contains("checkpoint 记录损坏") || m.contains("CHECKPOINT 不存在")) return DBCorruptReason.BASELINE_CORRUPT;
         if (m.contains("未知布局版本") || m.contains("layout") || m.contains("MAGIC")) return DBCorruptReason.LAYOUT_UNSUPPORTED;
         if (m.contains("历史存在环") || m.contains("id 与路径不一致")) return DBCorruptReason.AMBIGUOUS_TOPOLOGY;
-        return DBCorruptReason.COMMIT_CHAIN_BROKEN;
+        // 链断由 Ⅰ 档 bootstrap 落点处理，绝不作为 Ⅲ 档 reason 兜底；
+        // 走到这里说明连落点都没建立，按「无可靠重建起点」归类。
+        return DBCorruptReason.BASELINE_CORRUPT;
     }
 
     /** 全图清单里的实际诊断集合（含 Ⅱ 档非致命项）。 */
@@ -315,23 +317,38 @@ public final class Databases {
         return out;
     }
 
-    /** Ⅲ 档：基线损坏 / HEAD 不知在哪 / 不存在最佳恢复 / 可能全部崩坏。 */
-    private static DBCorruptReason fatalReason(Set<DBCorruptReason> reasons) {
-        for (DBCorruptReason r : new DBCorruptReason[]{DBCorruptReason.BASELINE_CORRUPT,
-                DBCorruptReason.HEAD_UNLOCATABLE, DBCorruptReason.AMBIGUOUS_TOPOLOGY,
-                DBCorruptReason.LAYOUT_UNSUPPORTED}) if (reasons.contains(r)) return r;
+    /**
+     * Ⅲ 档只在<b>没有任何可验证落点</b>（无法 bootstrap 进 Session 运行时）
+     * 或 HEAD 不知在哪 / 拓扑歧义 / 布局不支持这类硬阻塞时才成立。
+     *
+     * <p>单个 CHECKPOINT 坏、历史链断裂、部分 COMMIT 丢失都不算：只要
+     * {@code okAnchors} 非空就有合适落点，先落下去再说——恢复是 bootstrap，
+     * 不是把数据修到最好。
+     */
+    private static DBCorruptReason fatalReason(DBVerifyReport report) {
+        Set<DBCorruptReason> reasons = reasonsOf(report);
+        if (report.getOkAnchors().isEmpty()) {
+            for (DBCorruptReason r : new DBCorruptReason[]{DBCorruptReason.HEAD_UNLOCATABLE,
+                    DBCorruptReason.BASELINE_CORRUPT, DBCorruptReason.AMBIGUOUS_TOPOLOGY,
+                    DBCorruptReason.LAYOUT_UNSUPPORTED}) if (reasons.contains(r)) return r;
+            // 无基线即无重建起点；不把 COMMIT_CHAIN_BROKEN 报成 Ⅲ 档
+            return DBCorruptReason.BASELINE_CORRUPT;
+        }
+        for (DBCorruptReason r : new DBCorruptReason[]{DBCorruptReason.HEAD_UNLOCATABLE,
+                DBCorruptReason.AMBIGUOUS_TOPOLOGY, DBCorruptReason.LAYOUT_UNSUPPORTED})
+            if (reasons.contains(r)) return r;
         return null;
     }
 
     /**
-     * Ⅰ 档「毫无疑问的最佳恢复」：{@code okAnchors} 是 impl 按拓扑 + sha
-     * 排序的完好落点全集，最后一个即<b>最靠近 HEAD</b> 的那一位
-     * （重建方向恒为基线 root + 沿 COMMIT 方向重放，只前进不后退）。
+     * bootstrap 落点：{@code okAnchors} 是 impl 按拓扑 + sha 排成「距离 HEAD
+     * 由近到远」的可验证落点全集，<b>首位即距离 HEAD 最近的完好祖先</b>
+     * （＝损坏点前一位；重建方向恒为基线 root + 沿 COMMIT 方向重放）。
      * 报告不给 suggested，这里取的是可验证排序的端点，不是自动猜。
      */
     private static DBSnapshotPointer bestAnchor(DBVerifyReport report) {
         List<DBSnapshotPointer> a = report.getOkAnchors();
-        return a.isEmpty() ? null : a.get(a.size() - 1);
+        return a.isEmpty() ? null : a.get(0);
     }
 
     /**
@@ -438,7 +455,7 @@ public final class Databases {
                 return Result.failure(classify(id, sr.getException()));
             }
             DBSpec spec = sr.getValue().get().getSpec();
-            boolean selfHealed = false;
+            int bootstraps = 0;
             while (true) {
                 DBFlyweight f = FLYWEIGHTS.get(id);
                 if (f == null) {
@@ -448,12 +465,18 @@ public final class Databases {
                         fresh.initialize();
                     } catch (RuntimeException e) {
                         fresh.dispose();      // 未入注册表、未 acquire
-                        // 三档判定只在初始权威态早退失败后触发一次显式全图
+                        // 三档判定只在初始权威态早退失败后触发显式全图
                         // 重查；正常启动路径绝不扫全图、也不重复调 state。
-                        if (selfHealed) return Result.failure(classify(id, e));
+                        // 落点后若仍加载失败，允许沿更靠前的完好祖先再落一次
+                        // （bootstrap 不强求一次就恢复到最好），次数有上限。
+                        if (bootstraps >= MAX_BOOTSTRAP_LANDINGS) {
+                            return Result.failure(new DBStorageCorruptException(id,
+                                    DBCorruptReason.AMBIGUOUS_TOPOLOGY,
+                                    "bootstrap 落点反复失败: " + e.getMessage()));
+                        }
                         Result<DBSession> failed = recoveryOrFailure(id, m, e);
                         if (failed != null) return failed;
-                        selfHealed = true;   // Ⅰ 档自愈完成，重走一次创建
+                        bootstraps++;        // bootstrap 落点完成，重走一次创建
                         continue;
                     }
                     DBFlyweight prev = FLYWEIGHTS.putIfAbsent(id, fresh);
@@ -481,25 +504,36 @@ public final class Databases {
         }
     }
 
+    /** bootstrap 落点重试上限：防止无进展时无限循环，不是「恢复到最好」的次数。 */
+    private static final int MAX_BOOTSTRAP_LANDINGS = 4;
+
     /**
-     * 初始化失败后的三档判定。返回 {@code null} 表示 Ⅰ 档自愈已完成、
-     * 调用方应重走创建；否则返回带内交付的 {@code Result.failure}。
+     * 初始化失败后的 bootstrap 落点。返回 {@code null} 表示已把 HEAD 重写到
+     * 合适落点、调用方应重走创建；否则返回带内交付的 {@code Result.failure}。
      *
-     * <p>Ⅲ 档（基线损坏 / HEAD 不知在哪 / 不存在最佳恢复 / 可能全部崩坏）
-     * 才强行中断当前流程，让上层走强制恢复流程；Ⅰ / Ⅱ 档都只经
-     * {@code msg/error} 通知，不中断。
+     * <p><b>恢复更像 bootstrap</b>：目标是走一个合适的落点、能进入 Session
+     * 运行时，<b>并不强求把数据恢复到最好</b>。真正的修复依赖 Session 运行时
+     * 的后续能力——语义分割、merge、远程拉备份 merge、历史操作等。因此只要
+     * {@code okAnchors} 非空且没有硬阻塞，就落到<b>距离 HEAD 最近的完好
+     * 祖先</b>（历史链断裂也在其中），绝不因 {@code COMMIT_CHAIN_BROKEN}
+     * 把上层推进强制恢复流程。
+     *
+     * <p>Ⅲ 档只在无验证落点 / HEAD 不知在哪 / 拓扑歧义 / 布局不支持时才
+     * 强行中断；Ⅰ / Ⅱ 档都只经 {@code msg/error} 通知，不中断。
      */
     private static Result<DBSession> recoveryOrFailure(Keyword id, DBManager m, Throwable cause) {
         Result<DBVerifyReport> vr = m.verify(id);
         if (!vr.isSuccess()) {
-            return Result.failure(classify(id, vr.getException()));
+            return Result.failure(new DBStorageCorruptException(id,
+                    DBCorruptReason.HEAD_UNLOCATABLE,
+                    "verify 不可得: " + vr.getException()));
         }
         DBVerifyReport report = vr.getValue().get();
         Set<DBCorruptReason> reasons = reasonsOf(report);
-        DBCorruptReason fatal = fatalReason(reasons);
+        DBCorruptReason fatal = fatalReason(report);
         if (fatal != null) {
             return Result.failure(new DBStorageCorruptException(id, fatal,
-                    "verify: " + report.getNodes().size() + " nodes"));
+                    "无可验证落点: " + report.getNodes().size() + " nodes"));
         }
         // Ⅱ 档：不损坏 HEAD 状态的错误只上报，不强行中断
         for (DBCorruptReason r : reasons) {
@@ -507,17 +541,22 @@ public final class Databases {
                 notifyError("带病加载：非致命旁支损坏 " + r, id, report);
             }
         }
-        // Ⅰ 档毫无疑问的最佳恢复：落点由框架算，只重写 HEAD，
-        // 用户无感、根本不进入用户参与的恢复流程。
+        // bootstrap 落点：距离 HEAD 最近的完好祖先。只重写 HEAD，
+        // 用户无感、根本不进入用户参与的强制恢复流程。
         DBSnapshotPointer best = bestAnchor(report);
-        if (best == null || !reasons.contains(DBCorruptReason.COMMIT_CHAIN_BROKEN)) {
-            return Result.failure(classify(id, cause));
+        if (best == null) {
+            return Result.failure(new DBStorageCorruptException(id,
+                    DBCorruptReason.BASELINE_CORRUPT, "无可验证落点"));
         }
         Result<DBRecoverResult> rr = m.recover(id, best, reasons);
         if (!rr.isSuccess()) {
+            // 落点动作本身失败才属于「必要」的强制恢复；不伪装成已修好，
+            // 也不把历史链断裂报成 Ⅲ 档原因。
+            notifyError("bootstrap 落点失败", id, rr.getException());
             return Result.failure(classify(id, rr.getException()));
         }
-        notifyError("加载期自愈：HEAD 已重写到最佳完好落点", id, rr.getValue().get());
+        notifyError("加载期自愈：HEAD 已重写到最近完好祖先（bootstrap 落点）",
+                id, rr.getValue().get());
         return null;
     }
 

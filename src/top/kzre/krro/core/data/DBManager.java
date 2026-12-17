@@ -402,6 +402,12 @@ public interface DBManager {
     // <p><b>三档判定</b>：Ⅰ 加载期自愈（内建于 Databases.createSession 的
     // 加载路径，用户无感）、Ⅱ 带病加载、Ⅲ 强制恢复。只有 Ⅲ 档才走
     // 用户参与的 verify → 指定 head 位置 → recover 这套恢复流程。
+    //
+    // <p><b>恢复更像 bootstrap</b>：目标是走一个合适的落点、能进入
+    // Session 运行时，并不强求把数据恢复到最好。历史链断裂
+    // （COMMIT_CHAIN_BROKEN）也有合适落点＝距离 HEAD 最近的完好祖先，
+    // 有就先落下去，绝不因此推进强制恢复流程；真正的修复依赖 Session
+    // 运行时的语义分割 / merge / 远程拉备份 merge / 历史操作等后续能力。
 
     /**
      * <b>全图摘要（只读）</b>：逐节点给出 {@link DBNodeStatus} 的
@@ -417,7 +423,7 @@ public interface DBManager {
 
     /**
      * <b>指针位置移动 = 把 HEAD 重写到用户指定的 {@code targetPointer}</b>。
-     * 只在 Ⅲ 档（不存在最佳恢复）由上层调用；上层先读
+     * 只在 Ⅲ 档（没有任何可验证落点）由上层调用；上层先读
      * {@link DBStorageCorruptException#getReason()}、经 {@link #verify} 重查
      * 全量清单，再把「我接受的原因」以 {@code acceptedReasons} 集合传入。
      *

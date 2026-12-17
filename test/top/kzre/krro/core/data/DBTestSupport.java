@@ -416,6 +416,8 @@ final class DBTestSupport {
         volatile int recoverCalls;
         volatile int purgeCalls;
         volatile Set<DBCorruptReason> acceptedReasons;
+        /** 上一次 bootstrap 落点，供「距离 HEAD 最近完好祖先」回归断言。 */
+        volatile DBSnapshotPointer lastRecoverTarget;
 
         synchronized St st(Keyword id) {
             St s = states.get(id);
@@ -598,6 +600,7 @@ final class DBTestSupport {
                 DBSnapshotPointer target, Set<DBCorruptReason> accepted) {
             recoverCalls++;
             acceptedReasons = accepted;
+            lastRecoverTarget = target;
             DBVerifyReport r = report;
             if (r != null) {
                 Set<DBCorruptReason> actual = new LinkedHashSet<>();
