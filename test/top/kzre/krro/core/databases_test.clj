@@ -175,7 +175,9 @@
     (let [ms (.getDeclaredMethods (clojure.lang.RT/classForName
                                     "top.kzre.krro.core.data.DBManager"))
           names (set (map #(.getName %) ms))]
-      (is (= 19 (count ms)))
+      (is (= 22 (count ms)) "21 个契约方法 + 1 个带默认实现的运维能力")
+      (doseq [n ["verify" "recover" "purgeCorrupt"]]
+        (is (contains? names n) (str "恢复层能力: " n)))
       (is (contains? names "pathStats"))
       (is (not (contains? names "prune")) "不存在单一 spec 的 prune 方法")
       (doseq [n ["discardCheckpointSubtree" "mergeCommits" "moveCheckpoint"
@@ -199,7 +201,7 @@
           (is (not (contains? names n)) "旧规范 / 策略性 API 不应在接口上"))
         (is (every? #(= "top.kzre.krro.core.util.Result" (.getName %)) rets)
             "返回类型就是容器本身，不是包在外面的结果类")))
-    (testing "12 个载荷数据类：顶层文件、DB 前缀、无泛型、无嵌套类"
+    (testing "14 个载荷数据类：顶层文件、DB 前缀、无泛型、无嵌套类"
       (doseq [n ["DBSpecResult" "DBDefineResult" "DBStateResult"
                  "DBDiffResult" "DBStatsResult" "DBHeadResult"
                  "DBHistoryResult" "DBJumpResult" "DBCommitResult"

@@ -457,6 +457,13 @@ final class DBSessionImpl implements DBSession {
     // ───────────── DBManager 的必要方法（去掉 dbid，经 Session 代理） ─────────────
 
     /** 存储层句柄只在本类内部取用；用户拿不到它，接口上也没有装饰代理。 */
+    @Override
+    public Result<DBPurgeResult> purgeCorrupt() {
+        // 只改磁盘文件与拓扑边：不动内存态、不动账本、不触发 CAS /
+        // autoPrune；被删节点从未进入当前账本，故无需 shared / release。
+        return manager().purgeCorrupt(getId());
+    }
+
     private DBManager manager() { return flyweight.getManager(); }
 
     /**

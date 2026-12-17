@@ -26,4 +26,4 @@ core.util 分发到 krro.core.util 模块
 krro-aot 主要目标是把 已经捆绑好的jar中的clojure编译成class 文件并打包，不会重新管内部jar的分发
 krro 模块全走 krro 开头如上述的 krro.core.app 按主要分层进行分割. 
 kotlin 部分以 platform 为分模块，如 krro.platform.app, krro.platform.openapi 等等
-重分发的责任给 krro-build. 需要携带 krro-package.edn 文件来声明重分发和依赖.
+重分发的责任给 krro-rejar. 需要携带 krro-package.edn 文件来声明重分发和依赖.

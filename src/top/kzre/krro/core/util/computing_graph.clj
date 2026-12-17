@@ -1,22 +1,5 @@
 (ns ^:deprecated top.kzre.krro.core.util.computing-graph
-  "计算图抽象——依赖图求解。
-
-   采用 Kahn 算法：
-     - 预计算 reverse-deps（谁依赖我）和 in-degree（我依赖几个）
-     - 初始 ready = in-degree 为 0 的节点
-     - 每完成一个节点——它 reverse-deps 中每个节点的 in-degree 减 1
-     - in-degree 变 0 → 加入 ready
-     - 循环直到全部完成
-
-   求解过程用 ploop 驱动——每轮批量并行计算用 promise/all。
-
-   错误定位：任一节点 compute 失败时——异常包装为 ex-info——
-   携带 :node-id / :inputs / :cause——精确定位。
-
-   节点抽象：
-     - INode 协议——solve / graph 依赖此协议
-     - Node record——默认实现——通过 node 构造
-     - 高级用户可以定义自己的节点类型——实现 INode 协议即可"
+  "移动到外部维护"
   (:require
     [clojure.set :as set]
     [top.kzre.krro.core.util.promise :as promise :refer [ploop precur]]))

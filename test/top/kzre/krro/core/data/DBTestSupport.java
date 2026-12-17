@@ -114,7 +114,7 @@ final class DBTestSupport {
     /** 同包可见：取 Session 绑定的 dbid（仅测试用，不对外暴露）。 */
     static Keyword idOf(DBSession s) { return ((DBSessionImpl) s).getId(); }
 
-    static DBSession session(Keyword id) { return Databases.createSession(id); }
+    static DBSession session(Keyword id) { return Databases.createSession(id).getValue().get(); }
 
     /** 顶层值树：一个 MAP 型 DataItem，容器是 Clojure 持久化 map，
      *  子项是裸标量糖（不递归包装）。 */
@@ -411,6 +411,11 @@ final class DBTestSupport {
     /** 19 个方法的一份内存履约；所有计数线程安全，供并发/压力测试断言。 */
     static final class FakeDBManager implements DBManager {
         final ConcurrentHashMap<Keyword, St> states = new ConcurrentHashMap<>();
+        /** 注入的全图摘要：为 null 时给一份干净报告。 */
+        volatile DBVerifyReport report;
+        volatile int recoverCalls;
+        volatile int purgeCalls;
+        volatile Set<DBCorruptReason> acceptedReasons;
 
         synchronized St st(Keyword id) {
             St s = states.get(id);
@@ -574,6 +579,46 @@ final class DBTestSupport {
                 return Result.success(new DBHistoryResult(new DBHistoryForest(
                         new ArrayList<>(s.checkpoints), nodes, s.head)));
             }
+        }
+
+        @Override public Result<DBVerifyReport> verify(Keyword id) {
+            DBVerifyReport r = report;
+            if (r == null) {
+                St s = st(id);
+                r = new DBVerifyReport(id,
+                        Collections.singletonList(new DBNodeStatus(DBNodeStatus.Kind.HEAD,
+                                "head", -1L, -1L, true, null, true, true, true, false,
+                                "HEAD pointer")),
+                        Collections.singletonList(s.head), s.head);
+            }
+            return Result.success(r);
+        }
+
+        @Override public Result<DBRecoverResult> recover(Keyword id,
+                DBSnapshotPointer target, Set<DBCorruptReason> accepted) {
+            recoverCalls++;
+            acceptedReasons = accepted;
+            DBVerifyReport r = report;
+            if (r != null) {
+                Set<DBCorruptReason> actual = new LinkedHashSet<>();
+                for (DBNodeStatus n : r.getNodes())
+                    if (!n.isOk() && n.getReason() != null) actual.add(n.getReason());
+                if (!accepted.containsAll(actual)
+                        || accepted.contains(DBCorruptReason.LAYOUT_UNSUPPORTED)) {
+                    return Result.failure(new IllegalStateException("accepted reasons mismatch"));
+                }
+            }
+            St s = st(id);
+            s.head = target;
+            s.failState = false;      // 自愈后 state 可成功，等价于 HEAD 重写完成
+            return Result.success(new DBRecoverResult(s.head, target, accepted, 0, "",
+                    makeLog(DBLog.Kind.HEAD, target, DBLogMeta.empty())));
+        }
+
+        @Override public Result<DBPurgeResult> purgeCorrupt(Keyword id) {
+            purgeCalls++;
+            return Result.success(new DBPurgeResult(0, 0, 0, 0,
+                    makeLog(DBLog.Kind.COMPACT, st(id).head, DBLogMeta.empty())));
         }
     }
 }

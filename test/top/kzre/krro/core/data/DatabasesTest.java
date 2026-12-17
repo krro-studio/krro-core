@@ -440,4 +440,120 @@ class DatabasesTest {
         assertTrue(failed.getException() instanceof IllegalStateException);
         assertNull(failed.getValue().orElse(null));
     }
+
+    private static DBNodeStatus node(DBNodeStatus.Kind kind, boolean ok,
+                                     DBCorruptReason reason) {
+        return new DBNodeStatus(kind, "n", 0L, -1L, ok, reason, ok, ok,
+                true, ok, "recovery regression");
+    }
+
+    @Test void createSessionReturnsResultAndClassifiesFatalCorruption() {
+        Result<DBSession> ok = Databases.createSession(Keyword.intern("recovery.ok"));
+        assertTrue(ok.isSuccess(), "正常路径 session 创建 ok");
+        opened.add(ok.getValue().get());
+
+        FakeDBManager m = manager();
+        Keyword id = Keyword.intern("recovery.fatal");
+        m.st(id).failState = true;
+        m.report = new DBVerifyReport(id,
+                Collections.singletonList(node(DBNodeStatus.Kind.CHECKPOINT, false,
+                        DBCorruptReason.BASELINE_CORRUPT)),
+                Collections.emptyList(), null);
+        try {
+            Result<DBSession> r = Databases.createSession(id);
+            assertFalse(r.isSuccess());
+            assertTrue(r.getException() instanceof DBStorageCorruptException,
+                    "Ⅲ 档必须装进固定可判定的异常");
+            DBStorageCorruptException e = (DBStorageCorruptException) r.getException();
+            assertEquals(DBCorruptReason.BASELINE_CORRUPT, e.getReason());
+            assertEquals(id, e.getDbid());
+            assertFalse(r.getValue().isPresent());
+        } finally {
+            m.report = null;
+            m.st(id).failState = false;
+        }
+    }
+
+    @Test void bestRecoveryNeverEntersUserFlowAndStillCreatesSession() {
+        FakeDBManager m = manager();
+        Keyword id = Keyword.intern("recovery.best");
+        DBSnapshotPointer target = DBSnapshotPointer.memoryCheckpoint(new CheckpointId(0L));
+        m.st(id).failState = true;
+        m.report = new DBVerifyReport(id,
+                Collections.singletonList(node(DBNodeStatus.Kind.COMMIT, false,
+                        DBCorruptReason.COMMIT_CHAIN_BROKEN)),
+                Collections.singletonList(target), target);
+        int before = m.recoverCalls;
+        try {
+            Result<DBSession> r = Databases.createSession(id);
+            assertTrue(r.isSuccess(), "Ⅰ 档有最佳恢复：session 创建 ok，不进恢复流程");
+            opened.add(r.getValue().get());
+            assertEquals(before + 1, m.recoverCalls, "框架内部自动重写 HEAD");
+            assertTrue(m.acceptedReasons.contains(DBCorruptReason.COMMIT_CHAIN_BROKEN));
+            assertFalse(m.acceptedReasons.contains(DBCorruptReason.LAYOUT_UNSUPPORTED));
+        } finally {
+            m.report = null;
+            m.st(id).failState = false;
+        }
+    }
+
+    @Test void nonFatalDamageIsReportedButDoesNotStopSessionCreation() {
+        FakeDBManager m = manager();
+        Keyword id = Keyword.intern("recovery.nonfatal");
+        m.report = new DBVerifyReport(id,
+                Collections.singletonList(node(DBNodeStatus.Kind.AUDIT, false,
+                        DBCorruptReason.AUDIT_DAMAGED)),
+                Collections.emptyList(), m.st(id).head);
+        try {
+            Result<DBVerifyReport> v = Databases.verify(id);
+            assertTrue(v.isSuccess(), "全图摘要只读、不阻断加载");
+            assertFalse(v.getValue().get().isClean());
+            assertEquals(DBCorruptReason.AUDIT_DAMAGED,
+                    v.getValue().get().getNodes().get(0).getReason());
+            Result<DBSession> r = Databases.createSession(id);
+            assertTrue(r.isSuccess(), "Ⅱ 档不强行中断当前流程");
+            opened.add(r.getValue().get());
+        } finally {
+            m.report = null;
+        }
+    }
+
+    @Test void recoveryContractsAreEnumSetIndependentResultsAndThinException() {
+        assertEquals(9, DBCorruptReason.values().length);
+        for (DBCorruptReason r : new DBCorruptReason[]{DBCorruptReason.COMMIT_CHAIN_BROKEN,
+                DBCorruptReason.PAYLOAD_INVALID, DBCorruptReason.BASELINE_CORRUPT,
+                DBCorruptReason.HEAD_UNLOCATABLE, DBCorruptReason.AMBIGUOUS_TOPOLOGY,
+                DBCorruptReason.LAYOUT_UNSUPPORTED, DBCorruptReason.AUDIT_DAMAGED,
+                DBCorruptReason.ORPHAN_REFERENCE, DBCorruptReason.BLOB_DANGLING}) {
+            assertNotNull(DBCorruptReason.valueOf(r.name()));
+        }
+        // 三个结果载荷独立：恢复 / 清理 / 压缩不共用
+        assertNotEquals(DBRecoverResult.class, DBCompactResult.class);
+        assertNotEquals(DBPurgeResult.class, DBRecoverResult.class);
+        DBStorageCorruptException e = new DBStorageCorruptException(
+                Keyword.intern("x"), DBCorruptReason.HEAD_UNLOCATABLE, "head missing");
+        assertEquals(DBCorruptReason.HEAD_UNLOCATABLE, e.getReason());
+        assertEquals("head missing", e.getClue());
+        assertFalse(e.getClass().getDeclaredFields().length > 3, "异常是瘦的，不内嵌全量报告");
+    }
+
+    @Test void facadeExposesRecoveryAndSessionProxiesPurge() throws Exception {
+        assertTrue(Databases.class.getMethod("verify", Keyword.class)
+                .getReturnType() == Result.class);
+        assertTrue(Databases.class.getMethod("recover", Keyword.class,
+                DBSnapshotPointer.class, java.util.Set.class).getReturnType() == Result.class);
+        assertTrue(Databases.class.getMethod("purge", Keyword.class)
+                .getReturnType() == Result.class);
+        assertTrue(DBSession.class.getMethod("purgeCorrupt")
+                .getReturnType() == Result.class);
+        FakeDBManager m = manager();
+        int before = m.purgeCalls;
+        Result<DBSession> r = Databases.createSession(Keyword.intern("recovery.purge"));
+        DBSession s = r.getValue().get();
+        opened.add(s);
+        assertTrue(s.purgeCorrupt().isSuccess());
+        assertEquals(before + 1, m.purgeCalls, "purgeCorrupt 委托同一底层能力");
+        assertTrue(Databases.purge(Keyword.intern("recovery.purge")).isSuccess());
+        assertEquals(before + 2, m.purgeCalls);
+    }
 }

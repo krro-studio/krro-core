@@ -299,6 +299,19 @@ public interface DBSession extends AutoCloseable {
      */
     Result<DBCompactResult> detachCheckpointOrigin(DBSnapshotPointer checkpoint);
 
+    /**
+     * <b>一键清理所有损坏节点，以及损坏节点清理后的不可达 COMMIT</b>。
+     * 创建后运维动作：Ⅲ 档连 Session 都创建不出来时不可用，必须先走
+     * 强制恢复流程再 {@code createSession}。
+     *
+     * <p>先删损坏节点（完好子节点优先重连到最近完好祖先），再重算
+     * 「有 CHECKPOINT 溯源」可达性、删净连带不可达 COMMIT；悬空 blob
+     * 只报告不删。<b>不动内存态、不动所有权账本、不触发 CAS /
+     * autoPrune</b>，被删节点从未进入当前账本，故不 shared、不 release。
+     * 显式一键，恢复路径绝不自动删文件。
+     */
+    Result<DBPurgeResult> purgeCorrupt();
+
     /** 释放本实例对 Flyweight 的占用，幂等；内部排空刷盘队列，不向外抛异常。 */
     @Override void close();
 }

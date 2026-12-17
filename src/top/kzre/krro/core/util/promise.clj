@@ -1,18 +1,5 @@
 (ns ^:deprecated top.kzre.krro.core.util.promise
-  "Promise 抽象。Clojure 惯用的异步原语。
-
-   内部包装 CompletableFuture 用于线程安全和执行器调度，
-   对外暴露函数式 API，避免 reify。
-   适合用户简单的异步任务场景。
-
-   三类操作：
-     1. 构造：promise / resolved / rejected / async
-     2. 转换：then / map / tap / recover / handle
-     3. 组合：all / any / race
-     4. 阻塞：await / await-timeout / deref
-
-
-     "
+  "移动到外部维护"
   (:refer-clojure :exclude [promise await])
   (:import
    (clojure.lang IBlockingDeref IDeref IPending)

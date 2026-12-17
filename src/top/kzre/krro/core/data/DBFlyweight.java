@@ -81,12 +81,17 @@ public final class DBFlyweight {
         this.state = new AtomicReference<>();
     }
 
-    /** 同步取回权威态；必须在进入注册表、被任何实例 acquire 之前完成。 */
+    /**
+     * 同步取回权威态；必须在进入注册表、被任何实例 acquire 之前完成。
+     * 失败时把底层异常原样抛出，由 {@code Databases.createSession} 在初始化
+     * 边界归类成 {@link DBStorageCorruptException}；<b>绝不伪造初始指针</b>。
+     */
     void initialize() {
         Result<DBStateResult> r = manager.state(id);
         if (!r.isSuccess()) {
-            throw new IllegalStateException("DBFlyweight: 初始权威态查询失败: " + id,
-                    r.getException());
+            Throwable t = r.getException();
+            if (t instanceof RuntimeException) throw (RuntimeException) t;
+            throw new IllegalStateException("DBFlyweight: 初始权威态查询失败: " + id, t);
         }
         state.set(DBMemoryState.initial(r.getValue().get().getState(),
                 r.getValue().get().getHead(), r.getValue().get().getCredentials()));
@@ -213,8 +218,11 @@ public final class DBFlyweight {
 
     void dispose() {
         pathVerdicts.clear();
-        // 最后一个 Session 实例释放：整份内存态的所有权凭据全量归还
-        DataOwnship.releaseAll(state.get().getCredentials());
+        // 最后一个 Session 实例释放：整份内存态的所有权凭据全量归还。
+        // initialize 失败时未进注册表、state 从未 set；此处 null 防御是
+        // 双保险，防止半构造对象进 dispose 再炸一次 NPE。
+        DBMemoryState cur = state.get();
+        if (cur != null) DataOwnship.releaseAll(cur.getCredentials());
         // 队列与排空归 DBManager；本层释放后不再有未结案的刷盘
         refCount.set(DISPOSED);
     }

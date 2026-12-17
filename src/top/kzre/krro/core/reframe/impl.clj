@@ -77,7 +77,7 @@
     [top.kzre.krro.core.util.signal :as sig]
     [top.kzre.krro.core.variable :as variable])
   (:import [top.kzre.krro.core.data DataItem Databases DBSession
-            DBLogMeta DBOptimisticLockException]
+            DBLogMeta DBOptimisticLockException DBStorageCorruptException]
            [top.kzre.krro.core.util Result]))
 
 ;; require top.kzre.krro.core.data：Clojure 求值内核在该 ns，Databases
@@ -263,7 +263,19 @@
   [dbid]
   (when (get @sessions dbid)
     (throw (ex-info (str "DB already registered: " dbid) {:dbid dbid})))
-  (let [session    (Databases/createSession dbid)
+  (let [^Result created (Databases/createSession dbid)]
+    ;; Ⅲ 档：createSession 失败即磁盘损坏，reframe 抛异常、强行中断注册。
+    ;; 不 swap! sessions、不建 chan / go-loop、不返回 disposer；上层
+    ;; instanceof 读 reason，走 Databases/verify → recover 强制恢复流程。
+    (when (.isFailure created)
+      (let [cause  (.getException created)
+            reason (when (instance? DBStorageCorruptException cause)
+                     (.getReason ^DBStorageCorruptException cause))]
+        (throw (ex-info (str "DB 创建失败（磁盘损坏，需走强制恢复流程）: " dbid)
+                        {:dbid dbid :cause cause :reason reason}))))
+    ;; Ⅰ 档加载期自愈 / Ⅱ 档带病加载都返回 success，降级事实由 Java 侧
+    ;; msg/error 持久通知，这里正常注册、不重复上报。
+    (let [^DBSession session    (-> created .getValue .get)
         ;; 顶层包装要判实例是否命中注册集：定义元数据由 session 自己给
         ;; （不是存储层句柄），reg-db 取一次随 session 存下，不重复查。
         types      (.getTypes (.getSpec session))
@@ -289,7 +301,7 @@
        (async/<!! done-chan)          ; 排空已入队事件，避免竞态打到已释放 session
        (dispose-db-signals! dbid)
        (.close session)
-       (swap! sessions dissoc dbid))))
+       (swap! sessions dissoc dbid)))))
 
 ;; ═══════════════════════════════════════
 ;; 订阅查询

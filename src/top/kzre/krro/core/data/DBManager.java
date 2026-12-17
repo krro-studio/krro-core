@@ -3,6 +3,7 @@ package top.kzre.krro.core.data;
 import top.kzre.krro.core.util.Result;
 
 import clojure.lang.Keyword;
+import java.util.Set;
 
 /**
  * 数据库履约契约：krro-core 唯一定义的持久化入口，krro-platform 只做实现。
@@ -390,4 +391,64 @@ public interface DBManager {
      */
 
     Result<DBHistoryResult> history(Keyword dbid);
+
+    // ───────── 恢复层：底层能力由 DBManager 提供，门面在 Databases ─────────
+    //
+    // <p>三者都<b>不进 1..9 压缩形态序号</b>，也不归共同规则 1/2 约束。
+    // 恢复发生在<b>没有内存态、没有 Session、没有所有权账本</b>的窗口，
+    // 因此不 shared、不 release、不产生新凭据；由 Databases 静态门面
+    // 代理给上层，用户代码与功能插件不直接调用本接口的这些方法。
+    //
+    // <p><b>三档判定</b>：Ⅰ 加载期自愈（内建于 Databases.createSession 的
+    // 加载路径，用户无感）、Ⅱ 带病加载、Ⅲ 强制恢复。只有 Ⅲ 档才走
+    // 用户参与的 verify → 指定 head 位置 → recover 这套恢复流程。
+
+    /**
+     * <b>全图摘要（只读）</b>：逐节点给出 {@link DBNodeStatus} 的
+     * {@code isOk()} / {@code getReason()}，覆盖 head / 全部 CHECKPOINT /
+     * 全部 COMMIT / blob 引用 / 审计日志 / layout。
+     *
+     * <p><b>不阻断加载、不改任何文件</b>；{@link DBVerifyReport#getOkAnchors()}
+     * 是可作恢复落点的排序全集，<b>不给 suggested anchor</b>——
+     * 排序可以，推荐等于自动猜。全量扫描只在显式 verify 时做，
+     * 绝不塞进 {@code createSession} 的启动路径。
+     */
+    Result<DBVerifyReport> verify(Keyword dbid);
+
+    /**
+     * <b>指针位置移动 = 把 HEAD 重写到用户指定的 {@code targetPointer}</b>。
+     * 只在 Ⅲ 档（不存在最佳恢复）由上层调用；上层先读
+     * {@link DBStorageCorruptException#getReason()}、经 {@link #verify} 重查
+     * 全量清单，再把「我接受的原因」以 {@code acceptedReasons} 集合传入。
+     *
+     * <p>只重写 HEAD 指针 + 写一条 HEAD / COMPACT 日志，
+     * <b>不动 CHECKPOINT 基线版本、不删 COMMIT 文件</b>；
+     * {@code targetPointer} 必须可验证、且从某完好 CHECKPOINT 沿 COMMIT
+     * 方向可达；落在损坏点之后、无 CHECKPOINT 溯源、拓扑歧义处一律以
+     * {@code Result.failure} 拒绝。
+     *
+     * <p><b>知情同意 + TOCTOU 防护</b>：实现层重新确认当前实际诊断是
+     * {@code acceptedReasons} 的子集，不匹配即拒绝；诊断与恢复之间盘
+     * 可能又变了，不靠早退线索做决定。
+     * {@link DBCorruptReason#LAYOUT_UNSUPPORTED} 明确拒绝。
+     */
+    Result<DBRecoverResult> recover(Keyword dbid, DBSnapshotPointer targetPointer,
+                                   Set<DBCorruptReason> acceptedReasons);
+
+    /**
+     * <b>一键清理（创建后运维的底层能力）</b>：带默认实现，故不属于
+     * 21 个抽象契约方法；{@link DBSession#purgeCorrupt()} 代理到此。
+     *
+     * <p>删所有损坏节点（完好子节点优先重连到最近完好祖先），再以全部
+     * 完好 CHECKPOINT 为起点重算可达性，删掉清理后无 CHECKPOINT 溯源的
+     * 不可达 COMMIT。<b>悬空 blob 只报告不删</b>：内容寻址可能被多份基线
+     * 共享，与身份去重 / 所有权口径冲突。
+     *
+     * <p>不动内存态、不动所有权账本、不触发 CAS、不触发 autoPrune；
+     * 写一条 COMPACT 日志接续，不补写伪造历史日志。
+     */
+    default Result<DBPurgeResult> purgeCorrupt(Keyword dbid) {
+        return Result.failure(
+                new UnsupportedOperationException("DBManager 未实现 purgeCorrupt"));
+    }
 }

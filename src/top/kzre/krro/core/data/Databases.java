@@ -8,7 +8,9 @@ import clojure.lang.Var;
 
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.ServiceConfigurationError;
@@ -265,11 +267,104 @@ public final class Databases {
      * 活跃 Flyweight 表：按 id 共享内存态。<b>不是 Session 缓存</b>——表里
      * 只放 Flyweight，最后一个 Session 实例释放时立即移除，不永久占据内存。
      */
+    // ─────────────────────── 恢复层：通知 / 归类 / 门面 ───────────────────
+
+    /** 装配层日志门面；只静态取 Var 并 invoke，不加载 ns、不 deref。 */
+    private static final String MESSAGE_NS = "top.kzre.krro.core.message";
+    private static final Var MSG_ERROR = RT.var(MESSAGE_NS, "error");
+
+    /**
+     * <b>msg/error 是唯一持久出口</b>：Ⅰ 档自愈与 Ⅱ 档带病加载都走它，
+     * 不另开摘要通道、不在 {@code Result} 里塞第二通道。消息是持久的，
+     * 有什么信息就往里塞；早退线索不保证全量，全量靠显式 verify 重查。
+     */
+    private static void notifyError(String where, Keyword dbid, Object detail) {
+        try {
+            MSG_ERROR.invoke(new RuntimeException(where), where,
+                    RT.map("dbid", dbid, "detail", detail));
+        } catch (Throwable ignored) {
+            System.err.println("[Databases] " + where + " " + dbid + " " + detail);
+        }
+    }
+
+    /**
+     * <b>初始化边界的归类</b>：底层 I/O 故障一律折成固定可判定的
+     * {@link DBStorageCorruptException}，上层 {@code instanceof} 就知道
+     * 该去走恢复接口，不必解析异常消息文本。reason 优先取 verify 的
+     * 全量诊断；verify 也不可得时才用装配边界的启发式兜底。
+     */
+    private static Throwable classify(Keyword dbid, Throwable t) {
+        if (t instanceof DBStorageCorruptException) return t;
+        return new DBStorageCorruptException(dbid, heuristicReason(t),
+                String.valueOf(t.getMessage()));
+    }
+
+    private static DBCorruptReason heuristicReason(Throwable t) {
+        String m = String.valueOf(t.getMessage());
+        if (m.contains("HEAD 文件不存在") || m.contains("HEAD 记录损坏")) return DBCorruptReason.HEAD_UNLOCATABLE;
+        if (m.contains("checkpoint 记录损坏") || m.contains("CHECKPOINT 不存在")) return DBCorruptReason.BASELINE_CORRUPT;
+        if (m.contains("未知布局版本") || m.contains("layout") || m.contains("MAGIC")) return DBCorruptReason.LAYOUT_UNSUPPORTED;
+        if (m.contains("历史存在环") || m.contains("id 与路径不一致")) return DBCorruptReason.AMBIGUOUS_TOPOLOGY;
+        return DBCorruptReason.COMMIT_CHAIN_BROKEN;
+    }
+
+    /** 全图清单里的实际诊断集合（含 Ⅱ 档非致命项）。 */
+    private static Set<DBCorruptReason> reasonsOf(DBVerifyReport report) {
+        Set<DBCorruptReason> out = new LinkedHashSet<>();
+        for (DBNodeStatus n : report.getNodes()) if (!n.isOk() && n.getReason() != null) out.add(n.getReason());
+        return out;
+    }
+
+    /** Ⅲ 档：基线损坏 / HEAD 不知在哪 / 不存在最佳恢复 / 可能全部崩坏。 */
+    private static DBCorruptReason fatalReason(Set<DBCorruptReason> reasons) {
+        for (DBCorruptReason r : new DBCorruptReason[]{DBCorruptReason.BASELINE_CORRUPT,
+                DBCorruptReason.HEAD_UNLOCATABLE, DBCorruptReason.AMBIGUOUS_TOPOLOGY,
+                DBCorruptReason.LAYOUT_UNSUPPORTED}) if (reasons.contains(r)) return r;
+        return null;
+    }
+
+    /**
+     * Ⅰ 档「毫无疑问的最佳恢复」：{@code okAnchors} 是 impl 按拓扑 + sha
+     * 排序的完好落点全集，最后一个即<b>最靠近 HEAD</b> 的那一位
+     * （重建方向恒为基线 root + 沿 COMMIT 方向重放，只前进不后退）。
+     * 报告不给 suggested，这里取的是可验证排序的端点，不是自动猜。
+     */
+    private static DBSnapshotPointer bestAnchor(DBVerifyReport report) {
+        List<DBSnapshotPointer> a = report.getOkAnchors();
+        return a.isEmpty() ? null : a.get(a.size() - 1);
+    }
+
+    /**
+     * 静态门面：全图摘要（只读）。底层能力由 {@link DBManager#verify} 提供。
+     * 报告非 clean 时一并经 {@code msg/error} 上报——Ⅱ 档「不损坏 HEAD
+     * 状态的错误」不影响流程，但坏情况必须被持久地通知到用户。
+     */
+    public static Result<DBVerifyReport> verify(Keyword dbid) {
+        Result<DBVerifyReport> r = get().verify(Objects.requireNonNull(dbid, "dbid"));
+        if (r.isSuccess() && !r.getValue().get().isClean()) {
+            notifyError("全图摘要发现损坏节点", dbid, r.getValue().get());
+        }
+        return r;
+    }
+
+    /** 静态门面：把 HEAD 重写到用户指定的 {@code targetPointer}。 */
+    public static Result<DBRecoverResult> recover(Keyword dbid, DBSnapshotPointer targetPointer,
+                                                  Set<DBCorruptReason> acceptedReasons) {
+        return get().recover(Objects.requireNonNull(dbid, "dbid"),
+                Objects.requireNonNull(targetPointer, "targetPointer"),
+                Objects.requireNonNull(acceptedReasons, "acceptedReasons"));
+    }
+
+    /** 静态门面：一键清理（与 {@link DBSession#purgeCorrupt()} 同一底层能力）。 */
+    public static Result<DBPurgeResult> purge(Keyword dbid) {
+        return get().purgeCorrupt(Objects.requireNonNull(dbid, "dbid"));
+    }
+
     private static final ConcurrentHashMap<Keyword, DBFlyweight> FLYWEIGHTS =
             new ConcurrentHashMap<>();
 
     /** PhantomReference 自身必须被强引用，否则不会入队。 */
-    private static final java.util.Set<SessionRef> REFS =
+    private static final Set<SessionRef> REFS =
             Collections.newSetFromMap(new ConcurrentHashMap<SessionRef, Boolean>());
     private static final java.lang.ref.ReferenceQueue<DBSession> QUEUE =
             new java.lang.ref.ReferenceQueue<>();
@@ -334,45 +429,96 @@ public final class Databases {
      * 无链可重放，初始状态由 {@link DBManager#state(Keyword)}
      * 直接给出 seed 与指向初始快照基线的 HEAD。
      */
-    public static DBSession createSession(Keyword id) {
+    public static Result<DBSession> createSession(Keyword id) {
         Objects.requireNonNull(id, "id");
-        DBManager m = get();
-        Result<DBSpecResult> sr = m.spec(id);
-        if (!sr.isSuccess()) {
-            throw new IllegalStateException("Databases: 查询 DBSpec 失败: " + id,
-                    sr.getException());
-        }
-        DBSpec spec = sr.getValue().get().getSpec();
-        while (true) {
-            DBFlyweight f = FLYWEIGHTS.get(id);
-            if (f == null) {
-                DBFlyweight fresh = new DBFlyweight(m, spec);
-                // 创建即加载：同步接管权威快照后才允许任何实例 acquire
-                try {
-                    fresh.initialize();
-                } catch (RuntimeException e) {
-                    fresh.dispose();          // 未入注册表、未 acquire
-                    throw e;
-                }
-                DBFlyweight prev = FLYWEIGHTS.putIfAbsent(id, fresh);
-                if (prev != null) {
-                    fresh.dispose();          // 竞态输了，未 acquire，直接释放
-                    f = prev;
-                } else {
-                    f = fresh;
-                }
+        try {
+            DBManager m = get();
+            Result<DBSpecResult> sr = m.spec(id);
+            if (!sr.isSuccess()) {
+                return Result.failure(classify(id, sr.getException()));
             }
-            if (!f.acquire()) {
-                // 恰与最后一个实例的 release 撞上：移除已失效项后重试
-                FLYWEIGHTS.remove(id, f);
-                continue;
+            DBSpec spec = sr.getValue().get().getSpec();
+            boolean selfHealed = false;
+            while (true) {
+                DBFlyweight f = FLYWEIGHTS.get(id);
+                if (f == null) {
+                    DBFlyweight fresh = new DBFlyweight(m, spec);
+                    // 创建即加载：同步接管权威快照后才允许任何实例 acquire
+                    try {
+                        fresh.initialize();
+                    } catch (RuntimeException e) {
+                        fresh.dispose();      // 未入注册表、未 acquire
+                        // 三档判定只在初始权威态早退失败后触发一次显式全图
+                        // 重查；正常启动路径绝不扫全图、也不重复调 state。
+                        if (selfHealed) return Result.failure(classify(id, e));
+                        Result<DBSession> failed = recoveryOrFailure(id, m, e);
+                        if (failed != null) return failed;
+                        selfHealed = true;   // Ⅰ 档自愈完成，重走一次创建
+                        continue;
+                    }
+                    DBFlyweight prev = FLYWEIGHTS.putIfAbsent(id, fresh);
+                    if (prev != null) {
+                        fresh.dispose();      // 竞态输了，未 acquire，直接释放
+                        f = prev;
+                    } else {
+                        f = fresh;
+                    }
+                }
+                if (!f.acquire()) {
+                    // 恰与最后一个实例的 release 撞上：移除已失效项后重试
+                    FLYWEIGHTS.remove(id, f);
+                    continue;
+                }
+                DBSessionImpl session = new DBSessionImpl(f);
+                SessionRef ref = new SessionRef(session, QUEUE, f);
+                REFS.add(ref);
+                session.attach(ref);
+                return Result.success(session);
             }
-            DBSessionImpl session = new DBSessionImpl(f);
-            SessionRef ref = new SessionRef(session, QUEUE, f);
-            REFS.add(ref);
-            session.attach(ref);
-            return session;
+        } catch (RuntimeException e) {
+            // 绝不产出半构造的 Session
+            return Result.failure(classify(id, e));
         }
+    }
+
+    /**
+     * 初始化失败后的三档判定。返回 {@code null} 表示 Ⅰ 档自愈已完成、
+     * 调用方应重走创建；否则返回带内交付的 {@code Result.failure}。
+     *
+     * <p>Ⅲ 档（基线损坏 / HEAD 不知在哪 / 不存在最佳恢复 / 可能全部崩坏）
+     * 才强行中断当前流程，让上层走强制恢复流程；Ⅰ / Ⅱ 档都只经
+     * {@code msg/error} 通知，不中断。
+     */
+    private static Result<DBSession> recoveryOrFailure(Keyword id, DBManager m, Throwable cause) {
+        Result<DBVerifyReport> vr = m.verify(id);
+        if (!vr.isSuccess()) {
+            return Result.failure(classify(id, vr.getException()));
+        }
+        DBVerifyReport report = vr.getValue().get();
+        Set<DBCorruptReason> reasons = reasonsOf(report);
+        DBCorruptReason fatal = fatalReason(reasons);
+        if (fatal != null) {
+            return Result.failure(new DBStorageCorruptException(id, fatal,
+                    "verify: " + report.getNodes().size() + " nodes"));
+        }
+        // Ⅱ 档：不损坏 HEAD 状态的错误只上报，不强行中断
+        for (DBCorruptReason r : reasons) {
+            if (r != DBCorruptReason.COMMIT_CHAIN_BROKEN && r != DBCorruptReason.PAYLOAD_INVALID) {
+                notifyError("带病加载：非致命旁支损坏 " + r, id, report);
+            }
+        }
+        // Ⅰ 档毫无疑问的最佳恢复：落点由框架算，只重写 HEAD，
+        // 用户无感、根本不进入用户参与的恢复流程。
+        DBSnapshotPointer best = bestAnchor(report);
+        if (best == null || !reasons.contains(DBCorruptReason.COMMIT_CHAIN_BROKEN)) {
+            return Result.failure(classify(id, cause));
+        }
+        Result<DBRecoverResult> rr = m.recover(id, best, reasons);
+        if (!rr.isSuccess()) {
+            return Result.failure(classify(id, rr.getException()));
+        }
+        notifyError("加载期自愈：HEAD 已重写到最佳完好落点", id, rr.getValue().get());
+        return null;
     }
 
     /** 当前活跃 Flyweight 数；供测试验证「没有实例就释放」。 */
