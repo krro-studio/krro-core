@@ -12,7 +12,7 @@ import java.util.List;
  * 不解释 ops、不持有 checkpoint 根值。
  *
  * <p><b>伴生的轻量路径元数据</b>：{@link #getTouchedPaths()} 是这段迁移里
- * 所有 op 的 {@code path} 展平集合，由 DBManager 从 AOF 记录顺手带上，
+ * 所有 op 的 {@code path} 展平集合，由 DBManager 从 提交记录顺手带上，
  * <b>不携带任何 {@link DataDiff} 值、不需要物化、不需要字节往返</b>。
  * 它专门服务于 {@link DBSession#pathChanged} 的失效判据：判据只读它，
  * 与重量级 {@code steps} 分开，避免"为了问一个路径是否变化而反序列化
@@ -69,7 +69,7 @@ public final class DBDiffSequence {
      *
      * <p>相交规则与 {@link DBPathVerdictCache#intersects} 共用同一实现：
      * 元素整数归一 long、浮点归一 double，与封闭标量 tag（Long / Double）
-     * 一致，避免调用方写 {@code 0} 而 AOF 读回 {@code 0L} 时误判不相交。
+     * 一致，避免调用方写 {@code 0} 而 盘上读回 {@code 0L} 时误判不相交。
      * kind 不参与豁免：{@code :diff} 同样可能改变叶子值。
      */
     public boolean touchesPrefix(List<Object> path) {

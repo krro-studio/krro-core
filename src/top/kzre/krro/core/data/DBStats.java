@@ -17,7 +17,7 @@ package top.kzre.krro.core.data;
  * 所以 {@link DBManager#stats} 要把两组代价都量化出来，让 Session 按当前
  * 数据分布选路；只看步数或只看 blob 大小都会选错。
  *
- * <p>普通不可变值类，DB 前缀、顶层文件；不含任何 AOF 内部形态，不含裸集合。
+ * <p>普通不可变值类，DB 前缀、顶层文件；不含任何 提交记录内部形态，不含裸集合。
  */
 public final class DBStats {
 

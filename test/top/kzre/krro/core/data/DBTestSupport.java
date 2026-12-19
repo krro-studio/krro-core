@@ -383,6 +383,7 @@ final class DBTestSupport {
         final AtomicInteger checkpointCalls = new AtomicInteger();
         final AtomicInteger compactCalls = new AtomicInteger();
         final AtomicInteger mergeCalls = new AtomicInteger();
+        final AtomicInteger mergeBranchCalls = new AtomicInteger();
         volatile boolean failCommit;
         volatile boolean failDiff;
         volatile boolean failState;
@@ -616,6 +617,32 @@ final class DBTestSupport {
             s.failState = false;      // 自愈后 state 可成功，等价于 HEAD 重写完成
             return Result.success(new DBRecoverResult(s.head, target, accepted, 0, "",
                     makeLog(DBLog.Kind.HEAD, target, DBLogMeta.empty())));
+        }
+
+        @Override public Result<DBMergeResult> merge(Keyword id,
+                DBSnapshotPointer other, DBLogMeta meta) {
+            St s = st(id);
+            s.mergeBranchCalls.incrementAndGet();
+            return Result.success(new DBMergeResult(s.head, s.head, other,
+                    Collections.<Keyword>emptySet(),
+                    makeLog(DBLog.Kind.COMPACT, s.head, meta)));
+        }
+
+        /** 协作段第一批：absorb / land 夹具桩，行为与 VfsDBManager 接线一致。 */
+        @Override public Result<DBAbsorbResult> absorb(Keyword id, DBBundle bundle) {
+            // 声明视图刷新摘要必须透传 bundle，与 VfsDBManager.absorb 同口径：
+            // DBCollab.pull 取 want 与 DBCollabTest 验收都依赖它，不能写死空集。
+            return Result.success(new DBAbsorbResult(bundle.getNodes().size(), 0L,
+                    bundle.getDeclaredRefs(),
+                    makeLog(DBLog.Kind.COMPACT, st(id).head, DBLogMeta.empty())));
+        }
+
+        @Override public Result<DBLandResult> land(Keyword id,
+                DBSnapshotPointer parent, DatabaseDiff diff, DBLogMeta meta) {
+            St s = st(id);
+            return Result.success(new DBLandResult(s.head, parent, s.head,
+                    Collections.<DBSnapshotPointer, DBSnapshotPointer>emptyMap(),
+                    makeLog(DBLog.Kind.COMPACT, s.head, meta)));
         }
 
         @Override public Result<DBPurgeResult> purgeCorrupt(Keyword id) {

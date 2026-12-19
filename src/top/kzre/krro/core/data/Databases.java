@@ -52,9 +52,14 @@ import java.util.concurrent.atomic.AtomicReference;
  * 的三对配置（autoPrune 等）与 jump / checkpoint
  * 驱动。Session 是固定实现，不引入依赖注入、服务查找或工厂策略化。
  *
- * <p><b>DBManager 安装</b>：{@link #install(DBManager)} 显式注入，
- * 包内 {@code get()} 先看缓存、没有才走 SPI 回退（SPI 只是完整性保证，
- * 装配层实际一律走显式 install）；两者都用
+ * <p><b>DBManager 安装（M2 装配修订）</b>：新装配走
+ * {@link #installFactory(DBManagerFactory)}（{@code url → DBManager}，依赖
+ * 倒置、可多实例）与 {@link #installRemoteFactory(DBRemoteFactory)}
+ * （{@code url → DBRemote} 业务接口对象）
+ * （{@code url → DBServer} 业务接口对象）；{@link #install(DBManager)} 为过渡期 deprecated 委托。
+ * Session 主路径的单例仍由下面的 {@code MANAGER} + SPI 回退承担，两套装配
+ * 互不干扰。包内 {@code get()} 先看缓存、没有才走 SPI 回退（SPI 只是
+ * 完整性保证，装配层实际一律走显式 install）；两者都用
  * {@link AtomicReference#compareAndSet} 保证只写入一次，且并发下所有调用方
  * 拿到同一个实例。SPI 由 krro-platform 提供
  * {@code META-INF/services/top.kzre.krro.core.data.DBManager} 条目。
@@ -181,12 +186,58 @@ public final class Databases {
 
     // ─────────────────── DBManager：显式安装 + SPI 回退 ───────────────────
 
-    /** 全局唯一的 DBManager，CAS 保证只写入一次。 */
+    /** 全局唯一的 DBManager，CAS 保证只写入一次（过渡期 Session 主路径）。 */
     private static final AtomicReference<DBManager> MANAGER = new AtomicReference<>();
 
-    /** 显式安装；已安装（含 SPI 回退装上的）再装直接报错，不静默替换。 */
+    /**
+     * <b>依赖倒置装配入口</b>：注入 {@link DBManagerFactory}，core 只认接口。
+     * CAS 保证只写入一次；具体 manager 由 {@code factory.open(url)} 按 url
+     * 产出，可多实例并存，不再受单例限制。
+     */
+    private static final AtomicReference<DBManagerFactory> FACTORY =
+            new AtomicReference<>();
+
+    public static void installFactory(DBManagerFactory factory) {
+        Objects.requireNonNull(factory, "factory");
+        if (!FACTORY.compareAndSet(null, factory)) {
+            throw new IllegalStateException("Databases: DBManagerFactory already installed");
+        }
+    }
+
+    /** 包内装配入口：取已注入的工厂；未注入时返回 null，由调用方决定回退。 */
+    static DBManagerFactory factory() { return FACTORY.get(); }
+
+    /**
+     * <b>客户端 SDK 实现工厂</b>：与 {@link #FACTORY} 对称，产出
+     * {@code url → DBRemote} 业务接口对象（内部构造那个 url 自己的
+     * {@code DBManager} 并装进 {@link DBServer}）。当前只做本地同地址空间
+     * 实现；真远程的 SDK 实现是后续阶段的事，本阶段不铺开第二个工厂。
+     */
+    private static final AtomicReference<DBRemoteFactory> REMOTE_FACTORY =
+            new AtomicReference<>();
+
+    public static void installRemoteFactory(DBRemoteFactory factory) {
+        Objects.requireNonNull(factory, "factory");
+        if (!REMOTE_FACTORY.compareAndSet(null, factory)) {
+            throw new IllegalStateException("Databases: DBRemoteFactory already installed");
+        }
+    }
+
+    /** 包内装配入口：取客户端 SDK 实现工厂；未注入时返回 null。 */
+    static DBRemoteFactory remoteFactory() { return REMOTE_FACTORY.get(); }
+
+    /**
+     * <b>过渡期兼容</b>：委托为一个忽略 url、恒返回已注入实例的 factory，
+     * 使既有测试网与 SPI 装配零改动；新装配请用
+     * {@link #installFactory(DBManagerFactory)}。
+     *
+     * @deprecated 违反依赖倒置：上层不该显式注入具体存储实例。
+     */
+    @Deprecated
     public static void install(DBManager manager) {
         Objects.requireNonNull(manager, "manager");
+        // 已注入正式 factory 时不再覆盖：两条装配路径并存、互不干扰
+        FACTORY.compareAndSet(null, url -> manager);
         if (!MANAGER.compareAndSet(null, manager)) {
             throw new IllegalStateException("Databases: DBManager already installed");
         }
@@ -274,11 +325,12 @@ public final class Databases {
     private static final Var MSG_ERROR = RT.var(MESSAGE_NS, "error");
 
     /**
-     * <b>msg/error 是唯一持久出口</b>：Ⅰ 档自愈与 Ⅱ 档带病加载都走它，
+     * <b>msg/error 是唯一持久出口</b>：Ⅰ 档自愈、Ⅱ 档带病加载与协作门面
+     * 的降级通知都走它（包内可见，供 {@link DBCollab} 复用同一出口）；
      * 不另开摘要通道、不在 {@code Result} 里塞第二通道。消息是持久的，
      * 有什么信息就往里塞；早退线索不保证全量，全量靠显式 verify 重查。
      */
-    private static void notifyError(String where, Keyword dbid, Object detail) {
+    static void notifyError(String where, Keyword dbid, Object detail) {
         try {
             MSG_ERROR.invoke(new RuntimeException(where), where,
                     RT.map("dbid", dbid, "detail", detail));

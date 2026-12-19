@@ -64,7 +64,7 @@ public final class DBLog {
         CHECKPOINT(1),
         /** 头指针设置。 */
         HEAD(2),
-        /** 历史压缩（Compaction）：AOF 历史节点的丢弃 / 融并 / 移动等重写。 */
+        /** 历史压缩（Compaction）：提交记录 历史节点的丢弃 / 融并 / 移动等重写。 */
         COMPACT(3);
 
         private final int value;

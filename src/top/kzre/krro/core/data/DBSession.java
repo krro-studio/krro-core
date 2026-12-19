@@ -312,6 +312,18 @@ public interface DBSession extends AutoCloseable {
      */
     Result<DBPurgeResult> purgeCorrupt();
 
+    /**
+     * <b>C 段合并</b>：把 {@code other} 位置那一支的效果折进当前身份，
+     * 代理到 {@link DBManager#merge}。当前身份由本 Session 的 DB 全局状态
+     * 给出，不显式入参。
+     *
+     * <p>不相交语义块可并行合并，落成一次新 COMMIT 并推进 HEAD；相交则
+     * {@code Result.failure(DBMergeConflictException)} 带上相撞组与两条净
+     * 变换的上下文，整体拒绝、不产半成品。成功结果按 {@code getNewCommit()}
+     * 刷新内存态（与 {@code moveHead} 同构），失败不刷新。
+     */
+    Result<DBMergeResult> merge(DBSnapshotPointer other, DBLogMeta meta);
+
     /** 释放本实例对 Flyweight 的占用，幂等；内部排空刷盘队列，不向外抛异常。 */
     @Override void close();
 }

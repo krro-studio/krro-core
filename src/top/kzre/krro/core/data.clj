@@ -287,6 +287,7 @@
 
 (defn- path-of [^Oplog op] (vec (or (.getPath op) [])))
 
+;; TODO 和 Java 的重复了
 (defn- op-compare [^Oplog a ^Oplog b]
   (let [pa (path-of a), pb (path-of b)
         d  (compare (count pa) (count pb))]

@@ -464,6 +464,13 @@ final class DBSessionImpl implements DBSession {
         return manager().purgeCorrupt(getId());
     }
 
+    @Override
+    public Result<DBMergeResult> merge(DBSnapshotPointer other, DBLogMeta meta) {
+        Result<DBMergeResult> r = manager().merge(getId(), other, meta);
+        if (r.isSuccess()) refreshIfHeadMoved(r.getValue().get().getNewCommit());
+        return r;
+    }
+
     private DBManager manager() { return flyweight.getManager(); }
 
     /**

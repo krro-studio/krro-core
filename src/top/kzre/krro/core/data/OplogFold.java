@@ -49,28 +49,27 @@ import java.util.Objects;
  * 携带底层凭据；消去 / 保留的载荷仍由 {@link DataOwnship#credentialsOf}
  * 沿 Oplog 顶层载荷收集。折叠是历史重写，不新增 manager 侧释放点。
  *
- * <p><b>保守边界（第一层已知限制，属「复杂在优化」的后续项）</b>：四类
- * 组合本类抛 {@link UnsupportedSegmentException} 而不是产出不等价结果：
+ * <p><b>段起始值树（A-2 求值优化）</b>：三参 {@link #fold(List, DataTypeRegistry,
+ * DataItem)} 收 {@code from} 位置的完整值树（Kotlin 侧
+ * {@code ForestSnapshot.stateAt(from)} 求得），用来取段起始 old 载荷与
+ * 存在性，把三类原本保守拒绝的组合变成可执行消去：
  * <ul>
- *   <li><b>祖先覆盖冲突</b>：后代 ops 早于祖先整体覆盖。剪掉它们则折叠后
- *       op-compare 把后代排到祖先之后、正向不等价；留下它们则净 REPLACE
- *       的 old 只能取祖先 op 自己记录的 old（覆盖发生时的值），不是段起始
- *       值，反向回不到段起始。<b>严格双向等价要求净 REPLACE 的 old 是段
- *       起始值</b>，而不求值拿不到它——真正的祖先剪枝需要补上段起始值树
- *       （{@code from} 位置的 CHECKPOINT 基线可直接给），留作后续优化。</li>
- *   <li><b>INSERT 之后接 DIFF</b>：op-compare 里 INSERT 的 category 晚于
- *       DIFF，单组 ops 排序会打乱依赖。</li>
- *   <li><b>段起始只有 DIFF 提供的实例、随后又来覆盖型 op</b>：DIFF 不携带
- *       old 载荷，不求值补不回来。</li>
- *   <li><b>净恒等段曾隐式创建容器</b>：段起始与段末都不存在的 path 被消去，
- *       但 INSERT 在缺失键下会新建父容器，{@code dissoc-in-tree} 只删最后
- *       一层、不回收空父容器。两种情形都丢这个空壳：严格后代仍有净 op
- *       （后代从空基线重建祖先容器）、或本 path 是深层路径（自身 INSERT
- *       曾隐式建出父容器，如 {@code ['b',0]} 的 INSERT+DELETE 留下
- *       {@code {'b': []}}）。</li>
+ *   <li><b>祖先覆盖剪枝</b>：{@code p} 的 INSERT/DELETE/REPLACE 一旦确定，
+ *       整棵 {@code p.*} 后代净状态消去；净 REPLACE 的 old 由段起始值树
+ *       求值给出，严格双向等价（反向回到段起始，而不是覆盖发生时的值）；</li>
+ *   <li><b>段起始实例由 DIFF 提供</b>：DIFF 不携带 old，从段起始求值补回；</li>
+ *   <li><b>净恒等段隐式创建容器</b>：用段起始存在性判定；父容器在段起始
+ *       也不存在时生成一条显式空容器 INSERT，保持正向等价。</li>
  * </ul>
- * 这不是拒绝折叠语义，只是这几段本层不折叠；<b>接受即双向等价</b>，由
- * JUnit 的形态断言与自检脚本的同构模拟共同钉死。
+ *
+ * <p><b>唯一保留的保守边界</b>：INSERT 之后接 DIFF。op-compare 里 INSERT
+ * 的 category 晚于 DIFF，单组 ops 排序会打乱依赖，求值解决不了，仍抛
+ * {@link UnsupportedSegmentException}。两参重载不传段起始值树，退化为
+ * 最初的保守边界，供不触发求值优化的调用方使用。
+ *
+ * <p><b>接受即双向等价</b>：{@code apply(fold) ≡ apply(原)} 且 undo 回到
+ * {@code segmentStart}，由 JUnit 形态断言与自检脚本的同构模拟共同钉死。
+ * 求值只在折叠策略触发时做，普通 {@code commit} 路径不碰 {@code stateAt}。
  */
 public final class OplogFold {
 
@@ -96,11 +95,42 @@ public final class OplogFold {
     }
 
     /**
-     * 折叠一段按应用顺序排列的 ops。返回不可变列表；输入不被修改。
+     * <b>C 段合并的净变换入口</b>：把一段按应用顺序排列的 ops 求成净变换，
+     * 复用与 {@code fold} 完全相同的代数核心（覆盖消去、祖先剪枝、存在性
+     * 翻转、类型复合、输出 op-compare 序）。
      *
-     * @throws UnsupportedSegmentException 段内有本层不折叠的组合
+     * <p>与 {@code fold} 的差别只在<b>调用上下文</b>：{@code fold} 服务于
+     * 折叠策略，出度 = 1 / 不跨 CHECKPOINT / HEAD 必须是 {@code to} 这四条
+     * 窗口判据由 {@code Compactor.mergeCommits} 在调用前单独检查；合并的两段
+     * 来自 {@code ForestSnapshot.pathBetween(lca, ...)}，不需要窗口判据。
+     * <b>段内组合不合法仍抛 {@link UnsupportedSegmentException}</b>——等价性
+     * 是共同前提，不能因为换了调用方就放松。
+     *
+     * @param segmentStart LCA 位置的完整值树，即分组基准兼段起始 old 求值源
+     */
+    public static List<Oplog> net(List<Oplog> ops, DataTypeRegistry types,
+                                  DataItem segmentStart) {
+        return fold(ops, types, segmentStart);
+    }
+
+    /**
+     * 两参重载：<b>无段起始值树</b>，退化为折叠层最初的保守边界。
+     * 只在调用方不做求值优化时使用；两处压缩策略均走三参形态。
      */
     public static List<Oplog> fold(List<Oplog> ops, DataTypeRegistry types) {
+        return fold(ops, types, null);
+    }
+
+    /**
+     * 折叠一段按应用顺序排列的 ops。返回不可变列表；输入不被修改。
+     *
+     * @param segmentStart {@code from} 位置的完整值树，用来求段起始 old
+     *                     载荷与存在性；{@code null} 走保守边界
+     * @throws UnsupportedSegmentException 段内有本层不折叠的组合
+     */
+    public static List<Oplog> fold(List<Oplog> ops, DataTypeRegistry types,
+                                   DataItem segmentStart) {
+        final boolean haveStart = segmentStart != null;
         Map<PathKey, Net> nets = new LinkedHashMap<>();
         if (ops != null) {
             for (Oplog op : ops) {
@@ -108,11 +138,16 @@ public final class OplogFold {
                 List<Object> p = path(op);
                 PathKey key = new PathKey(p);
                 if (covering(op)) {
-                    // 祖先覆盖冲突：后代 ops 早于这次整体写，剪掉会破坏双向等价
-                    for (PathKey k : nets.keySet()) {
-                        if (strictDescendant(k.p, p)) {
-                            throw new UnsupportedSegmentException(
-                                    "后代 ops 早于祖先整体覆盖，本层不折叠: " + p);
+                    if (haveStart) {
+                        // 祖先覆盖剪枝：整体写清掉整棵子树，后代净状态消去；
+                        // 净 REPLACE 的 old 由段起始值树求值，双向等价成立。
+                        nets.keySet().removeIf(k -> strictDescendant(k.p, p));
+                    } else {
+                        for (PathKey k : nets.keySet()) {
+                            if (strictDescendant(k.p, p)) {
+                                throw new UnsupportedSegmentException(
+                                        "后代 ops 早于祖先整体覆盖，本层不折叠: " + p);
+                            }
                         }
                     }
                     Net net = nets.get(key);
@@ -122,8 +157,12 @@ public final class OplogFold {
                     }
                     if (!net.seen) {
                         net.seen = true;
-                        net.existing = op.getKind() != Oplog.Kind.INSERT;
-                        net.startOld = op.getOldItem();
+                        net.startOld = haveStart
+                                ? startValue(segmentStart, p)
+                                : op.getOldItem();
+                        net.existing = haveStart
+                                ? net.startOld != null
+                                : op.getKind() != Oplog.Kind.INSERT;
                     }
                     net.lastKind = op.getKind();
                     net.lastNew = op.getNewItem();
@@ -134,7 +173,9 @@ public final class OplogFold {
                         net = new Net(key);
                         net.seen = true;
                         // DIFF 作用于段起始处已有的实例叶子，但 DIFF 不携带 old 载荷
-                        net.existing = true;
+                        net.startOld = haveStart
+                                ? startValue(segmentStart, p) : null;
+                        net.existing = haveStart ? net.startOld != null : true;
                         nets.put(key, net);
                     }
                     net.diffs.add(op);
@@ -146,26 +187,38 @@ public final class OplogFold {
             Oplog cover = coverOp(net);
             if (cover == null && net.seen && !net.existing) {
                 // 段起始不存在 → … → 段末不存在的净恒等：INSERT 隐式创建的
-                // 容器可能被丢，且反向应用会留下空壳，双向不等价。两种情形：
-                //  (a) 严格后代仍有净 op —— 后代 INSERT 从空基线重建祖先容器；
-                //  (b) 本 path 是深层路径 —— 自身的 INSERT 曾隐式建出父容器，
-                //      消去后父容器不再被创建（如 ['b',0] INSERT+DELETE 留
-                //      下 {'b': []}）。
-                boolean implicitParent = net.key.p.size() > 1;
-                if (!implicitParent) {
-                    for (PathKey other : nets.keySet()) {
-                        if (strictDescendant(other.p, net.key.p)) {
-                            implicitParent = true;
-                            break;
+                // 容器可能被丢，且反向应用会留下空壳。
+                if (!haveStart) {
+                    boolean implicitParent = net.key.p.size() > 1;
+                    if (!implicitParent) {
+                        for (PathKey other : nets.keySet()) {
+                            if (strictDescendant(other.p, net.key.p)) {
+                                implicitParent = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (implicitParent) {
+                        throw new UnsupportedSegmentException(
+                                "净恒等段曾隐式创建容器，本层不折叠: " + net.key.p);
+                    }
+                } else {
+                    // 段起始父容器存在 ⇒ 空壳本就在段起始，消去安全；
+                    // 不存在 ⇒ 段末会留空壳，生成一条显式空容器 INSERT 保持正向等价。
+                    if (!net.key.p.isEmpty()) {
+                        List<Object> pp = new ArrayList<>(
+                                net.key.p.subList(0, net.key.p.size() - 1));
+                        if (!pp.isEmpty() && startValue(segmentStart, pp) == null) {
+                            Object k = net.key.p.get(net.key.p.size() - 1);
+                            DataItem empty = (k instanceof Number)
+                                    ? DataItem.vector(clojure.lang.PersistentVector.EMPTY)
+                                    : DataItem.map(clojure.lang.PersistentArrayMap.EMPTY);
+                            out.add(Oplog.insert(pp, empty));
                         }
                     }
                 }
-                if (implicitParent) {
-                    throw new UnsupportedSegmentException(
-                            "净恒等段曾隐式创建容器，本层不折叠: " + net.key.p);
-                }
             }
-            if (net.lastKind != null && net.existing && net.startOld == null) {
+            if (!haveStart && net.lastKind != null && net.existing && net.startOld == null) {
                 throw new UnsupportedSegmentException(
                         "折叠段起始实例由 DIFF 提供、无 old 载荷，随后又发生覆盖: " + net.key.p);
             }
@@ -182,6 +235,49 @@ public final class OplogFold {
         }
         out.sort(opCompare());          // TimSort 稳定：同 path 的净序列保持应用顺序
         return Collections.unmodifiableList(out);
+    }
+
+    /**
+     * 段起始值树在 path 处的 old 载荷（顶层壳）；路径不可下钻时返回 null。
+     * 只沿 path 走，不递归值树、不物化 IProxy 叶子。
+     *
+     * <p><b>不查注册集的 typeFor</b>：{@code segmentStart} 来自
+     * {@code ForestSnapshot.stateAt}，是从 CHECKPOINT 基线重放出的<b>已验证
+     * 值树</b>，不是用户输入。{@link DataItem#wrap} 的注册集判据是对用户
+     * 输入的包装约束，在这里重新查一次既多余、又会让折叠器与调用方传入的
+     * registry 产生不必要的耦合（例如类型复合用的注册表与值树里的实例类型
+     * 完全无关时也会误拒）。这里只做 O(1) 顶层分派：容器 / 标量 / 裸实例。
+     * 非法容器形态仍显式拒绝，不替违反约定的数据修补。
+     */
+    private static DataItem startValue(DataItem segmentStart, List<Object> p) {
+        if (segmentStart == null) return null;
+        Object cur = segmentStart.getData();
+        for (Object k : p) {
+            if (cur == null) return null;
+            Object next;
+            if (cur instanceof clojure.lang.ILookup) {
+                next = ((clojure.lang.ILookup) cur).valAt(k);
+            } else if (cur instanceof Map) {
+                next = ((Map<?, ?>) cur).get(k);
+            } else if (cur instanceof List && k instanceof Number) {
+                int i = ((Number) k).intValue();
+                List<?> l = (List<?>) cur;
+                next = (i >= 0 && i < l.size()) ? l.get(i) : null;
+            } else {
+                return null;
+            }
+            if (next == null) return null;
+            cur = next;
+        }
+        if (cur instanceof clojure.lang.IPersistentMap) return DataItem.map(cur);
+        if (cur instanceof clojure.lang.IPersistentVector) return DataItem.vector(cur);
+        if (DataItem.isValidScalar(cur)) return DataItem.scalar(cur);
+        if (cur instanceof Map || cur instanceof List) {
+            throw new UnsupportedSegmentException(
+                    "段起始值树在 path 处是非法容器形态: " + p);
+        }
+        // 裸类型化实例 / IProxy 叶子：值形态、原样保留，同一对象不复制
+        return DataItem.instance(cur);
     }
 
     /** 一个 path 的净状态：段起始存在性 + 最后一次覆盖 + 幸存的 DIFF 序列。 */

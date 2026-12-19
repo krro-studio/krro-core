@@ -3,6 +3,7 @@ package top.kzre.krro.core.data;
 import top.kzre.krro.core.data.DBTestSupport.Owned;
 
 import clojure.lang.Keyword;
+import clojure.lang.RT;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
@@ -14,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -202,6 +204,88 @@ class OplogFoldTest {
                 () -> OplogFold.fold(Arrays.asList(
                         Oplog.insert(p("b", 0L), s(3)),
                         Oplog.delete(p("b", 0L), s(3))), noTypes()));
+    }
+
+    // ─────────────────── A-2：段起始值树（求值优化） ───────────────────
+
+    private static DataItem start(Object... kv) { return DataItem.map(RT.map(kv)); }
+
+    @Test
+    void segmentStartEnablesAncestorPruningWithStartOld() {
+        // 后代 ops 早于祖先整体覆盖：无 segmentStart 时是保守拒绝，
+        // 有段起始值树后整棵 p.* 消去、净 REPLACE 的 old 由段起始求值。
+        DataItem st = start("a", RT.map("x", 1L, "y", 2L));
+        List<Oplog> out = OplogFold.fold(Arrays.asList(
+                Oplog.replace(p("a", "x"), s(1), s(7)),
+                Oplog.insert(p("a", "z"), s(3)),
+                Oplog.replace(p("a"), DataItem.map(RT.map("x", 1L, "y", 2L)), s(20))),
+                noTypes(), st);
+        assertEquals(1, out.size(), "祖先覆盖剪枝后只剩一条净 op");
+        assertEquals(Oplog.Kind.REPLACE, out.get(0).getKind());
+        assertEquals(p("a"), out.get(0).getPath());
+        assertEquals(20, out.get(0).getNewItem().getData());
+        // old 必须是段起始值树在 [a] 处的容器，而不是覆盖发生时的中间值
+        assertEquals(1L, ((Map<?, ?>) out.get(0).getOldItem().getData()).get("x"));
+        assertEquals(2L, ((Map<?, ?>) out.get(0).getOldItem().getData()).get("y"));
+    }
+
+    @Test
+    void segmentStartSuppliesOldForDiffOnlyInstance() {
+        // 段起始实例只由 DIFF 提供、随后又来覆盖型 op：旧边界缺 old 载荷；
+        // 有段起始值树后从 start 求值补回，不用 op 的 old。
+        DataItem st = start("a", 5);
+        List<Oplog> out = OplogFold.fold(Arrays.asList(
+                Oplog.diff(p("a"), TK, shift(1)),
+                Oplog.replace(p("a"), s(6), s(2))), foldableTypes(), st);
+        assertEquals(1, out.size());
+        assertEquals(Oplog.Kind.REPLACE, out.get(0).getKind());
+        assertEquals(5, out.get(0).getOldItem().getData(), "old 取段起始值");
+        assertEquals(2, out.get(0).getNewItem().getData());
+    }
+
+    @Test
+    void segmentStartKeepsImplicitParentContainer() {
+        // 深层 path 净恒等、段起始没有父容器 ⇒ 生成一条显式空容器 INSERT，
+        // 保持正向等价（原序列 INSERT 会隐式建出 []）。
+        DataItem st = start();
+        List<Oplog> out = OplogFold.fold(Arrays.asList(
+                Oplog.insert(p("b", 0L), s(3)),
+                Oplog.delete(p("b", 0L), s(3))), noTypes(), st);
+        assertEquals(1, out.size());
+        assertEquals(Oplog.Kind.INSERT, out.get(0).getKind());
+        assertEquals(p("b"), out.get(0).getPath());
+        assertTrue(((List<?>) out.get(0).getNewItem().getData()).isEmpty());
+        // 父容器在段起始已存在时消去就是安全的
+        DataItem withParent = start("b", RT.vector());
+        assertTrue(OplogFold.fold(Arrays.asList(
+                Oplog.insert(p("b", 0L), s(3)),
+                Oplog.delete(p("b", 0L), s(3))), noTypes(), withParent).isEmpty());
+    }
+
+    @Test
+    void foldWithStartStillRejectsInsertThenDiff() {
+        // 唯一保留的保守边界：op-compare 序与依赖冲突，求值解决不了
+        assertThrows(OplogFold.UnsupportedSegmentException.class,
+                () -> OplogFold.fold(Arrays.asList(
+                        Oplog.insert(p("a"), s(1)),
+                        Oplog.diff(p("a"), TK, shift(1))), foldableTypes(), start()));
+    }
+
+    @Test
+    void credentialsSurviveStartOldEvaluation() {
+        Owned o1 = new Owned(), o2 = new Owned(), o3 = new Owned();
+        DataItem st = start("a", o1);
+        List<Oplog> out = OplogFold.fold(Arrays.asList(
+                Oplog.replace(p("a"), DataItem.instance(o1), DataItem.instance(o2)),
+                Oplog.replace(p("a"), DataItem.instance(o2), DataItem.instance(o3))),
+                foldableTypes(), st);
+        assertEquals(1, out.size());
+        assertSame(o1, out.get(0).getOldItem().getData(), "startOld 与段起始是同一对象");
+        Set<IDataOwnship> creds = DataOwnship.credentialsOf(out);
+        assertTrue(creds.contains(o1));
+        assertFalse(creds.contains(o2));
+        assertTrue(creds.contains(o3));
+        assertEquals(0, o1.freed.get(), "折叠器不做 shared / release");
     }
 
     @Test

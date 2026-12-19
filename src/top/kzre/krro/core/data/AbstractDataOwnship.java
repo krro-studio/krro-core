@@ -28,10 +28,7 @@ public abstract class AbstractDataOwnship implements IDataOwnship {
 
     @Override
     public void shared() {
-        if (counter.getAndIncrement() < 0) {
-            counter.decrementAndGet();
-            throw new IllegalStateException("data already released");
-        }
+        counter.incrementAndGet();
     }
 
     @Override

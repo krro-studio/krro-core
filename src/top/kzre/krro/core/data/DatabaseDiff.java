@@ -14,12 +14,14 @@ package top.kzre.krro.core.data;
  *       走 {@link Databases#createDataItemDiff} 的普通求值方不受牵连。</li>
  * </ol>
  *
- * <p><b>唯一暴露点是 {@link Databases#createDatabaseDiff}</b>：
- * {@link Databases.DatabaseDiffSpec} 的 SPI 方法与 {@link DBManager} 履约面
- * 仍用通用 {@link DataItemDiff}，不对实现方做类型假设；门面在这里做一次
- * 契约校验，把 SPI 产出的变换提升为数据库级标记，不合规实现明确拒绝、
- * 不静默降级。实现侧（Clojure 逻辑内核、Kotlin 履约实现）通过 reify 本
- * 标记来标明「这棵 DataItem 是数据库根」；调用方不据此做执行逻辑分派。
+ * <p><b>由哪个方法声明，就由哪条路径承担</b>：
+ * {@link Databases.DatabaseDiffSpec#diffDatabase} 与
+ * {@link Databases#createDatabaseDiff} 这条根级路径直接返回本接口；
+ * {@link Databases.DatabaseDiffSpec#diffDataItem} 与
+ * {@link Databases#createDataItemDiff} 只返回通用 {@link DataItemDiff}。
+ * 规范由方法签名在编译期分开，<b>不靠门面 {@code instanceof} 运行时校验</b>，
+ * 也不让一个 SPI 方法返回两种规范。实现侧（Clojure 逻辑内核、Kotlin 履约
+ * 实现）的同一个应用器可同时满足两个契约；调用方不据此做执行逻辑分派。
  *
  * <p>因此 Clojure 侧退化为 {@link IDiff} 实现者：不再把 {@code Database} /
  * {@code DiffEntry} / {@code DiffHistory} 三个 record 抬成第一等跨桥入口，

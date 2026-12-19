@@ -188,6 +188,72 @@ public interface DBManager {
     // 子树可能彼此失去共同根，树退化成树林（见 {@link DBHistoryForest}）。
     // {@link DBCompactResult} 的 {@code head} / {@code keptCheckpoint} 标明
     // 权威分支的保留边界。
+    //
+    // <p><b>多头模型，没有显式 branch</b>：提交是记录数据、不是打版本，
+    // 打版本的是 CHECKPOINT（用户显式标签）。分支是 {@code parent} 关系逼
+    // 出来的形态，不是声明出来的隔离单元；{@link #head} 把头指针移到图上
+    // 另一位置、旧链不删，于是 HEAD 移动过程中产生若干分支。
+    //
+    // <p><b>多头指针的唯一动机是支持协作</b>：单份头指针下，远程托管无法
+    // 在一个仓库里表达多个状态，用户也就无法在一个仓库中并行工作。因此
+    // 指针<b>不是简单的位置数据</b>，而是<b>有身份、可持久化标识的实体</b>
+    // ——身份 + 当前 {@link DBSnapshotPointer} 位置。git 的 branch 本质上
+    // 就是指针的身份：别人往远程 push 了进度，本地先 pull；
+    // pull 到哪里的依据正是 branch 这个指针身份。
+    //
+    // <p><b>命名定稿：这个实体叫 DBRef</b>，身份叫 {@code DBRefId}（与
+    // {@code CommitId} / {@code CheckpointId} 同风格的 id 值类）；
+    // {@link DBSnapshotPointer} 保持原义，只表示「图上某个位置的标识」，
+    // 是 DBRef 的当前位置、不是身份本身。{@link #head} 系列不改名：
+    // 单份 head 即「默认 DBRef 的位置」，多头化后该方法移动默认 ref。
+    // 我们与 git 类似但不同：都有身份，但
+    // git 的 branch 是隔离的指针 + 完整快照 DAG；我们是
+    // <b>同一张图不同位置的具名指针</b>，共享同一份树林、彼此不隔离。
+    //
+    // <p><b>当前身份是本地 DB 的全局状态</b>：以哪个 {@code DBRefId} 操作
+    // <b>不需要显式声明</b>，它与当前状态强绑定。当前 API 不因此改动——
+    // 它们操作的就是本地 DB 当前记录的那个身份，在当前实现即默认身份；
+    // {@link #head} 读写的仍是它的位置。git 里 {@code HEAD} 作为符号引用
+    // 指向当前 branch 是同一层定性：命令默认作用于当前身份，不逐次传参。
+    //
+    // <p><b>pull 的本质</b>：把本地这个身份 {@code DBRef} 的 position
+    // 移到对端记录的该身份位置。该位置的 COMMIT 本地可能没有，
+    // 必须先把缺失节点从对端拉下来并入同一张图，<b>才能</b>移动过去
+    // ——位置必须先在本地图上可验证（拓扑 + sha），否则等于制造一个
+    // 悬空 HEAD，下次
+    // 加载只会落进恢复层 bootstrap。与恢复层是同一条不变量的两种走法：
+    // 恢复是「在本地已有节点里选可验证落点」，pull 是「先把远端位置变成
+    // 本地已有节点，再落到它」。
+    //
+    // <p><b>两层定序要分清</b>：图内先后由拓扑 + sha 判定，不依赖指针；
+    // 协作层 pull / push 的路由由<b>指针身份</b>判定。指针身份参与协作
+    // 定序，不参与图内定序；不引入外部权威序 / 版本向量。
+    //
+    // <p><b>A 段两项设计定稿（只定设计，不改实现行为）</b>：A-1 令
+    // {@code moveCheckpoint} 兑现「origin 有效 ⇒ 重连拓扑 / 无效 ⇒ 移动 +
+    // 即时删除被吸收段」，删除前按 {@code DBRefId} 枚举本地 ref 与对端
+    // 声明视图做悬空判定，段外 parent 须经 rehang 重挂到新基线；A-2 给路径
+    // 折叠代数补段起始值树（{@code from} 位置的 CHECKPOINT 基线可直接求
+    // 得），把祖先覆盖剪枝与存在性翻转从保守拒绝转为可执行消去。两者均
+    // 不扩大本接口 / {@code DBSession} 方法面，不改动已定稿的窗口判据、
+    // 双向等价与所有权边界。
+    //
+    // <p><b>协作协议层与 git 对齐</b>：ref 声明、want/have 协商、按内容
+    // 寻址的节点/载荷传输、先校验后入图、最后原子移动 ref、非快进拒绝，
+    // 都沿用 git 的成熟语义；差异只在存储模型（CHECKPOINT 基线 + 变换
+    // 序列，不是完整目录树快照）与「没有隔离的 branch」。协议是<b>独立
+    // 装配层接口</b>，不碰本地权威态，因此<b>本接口与 DBSession 方法面
+    // 一概不因此改动</b>；对端可以是远程托管服务器，也可以是本地另一个
+    // DB 位置，协议不区分。
+    //
+    // <p><b>stage 与 commit 合并了</b>：数据不是磁盘文件夹里的陌生文件，
+    // 全都是用户资产、全都要追踪，不需要用户区分那么多数据状态——没有
+    // index / 工作树 / 暂存区，提交即记录变换。这也解释了自动保存为何成立、
+    // 合并为何整体拒绝（没有 index 承载冲突态）、以及提交为何只是记录数据。
+    //
+    // <p>任何删段 / 折叠动作都要考虑「哪些具名指针落在被删段上」，不能
+    // 只看单份 head；身份本身不得被段删除抹掉。共同规则 1 的保护集在多头
+    // 下应读作「各指针所在子树的并集」。
 
     /**
      * <b>基元 1</b>：丢弃 {@code checkpoint} 指定的 CHECKPOINT，以及从它身上
@@ -440,6 +506,80 @@ public interface DBManager {
      */
     Result<DBRecoverResult> recover(Keyword dbid, DBSnapshotPointer targetPointer,
                                    Set<DBCorruptReason> acceptedReasons);
+
+    /**
+     * <b>C 段合并（独立整理动作，不进 1..9 序号）</b>：把 {@code other}
+     * 位置那一支的效果折进<b>当前身份</b>。当前身份是本地 DB 的全局状态，
+     * 不显式入参；{@code head} 即合并的 base。
+     *
+     * <p>以拓扑 + sha 求 LCA 与两条段，用 {@link OplogFold#net} 得两条净变换，
+     * 按 {@link DBSpec#getEngine()} 在 LCA 值树上的一份划分切分组集合：
+     * <b>不相交 ⇒ 可并行合并</b>，落成一次新 COMMIT（单 parent = 当前 HEAD、
+     * ops = 另一支净变换、新 sha），当前身份 HEAD 推进到它；
+     * <b>相交 ⇒ {@link DBMergeConflictException}</b> 带结构化上下文整体拒绝，
+     * 不产半成品权威态。另一支仍作旁支保留、不即时删；不动 CHECKPOINT 基线。
+     *
+     * <p>不引入 branch 抽象 / 双 parent / per-branch HEAD；「合并了两支」由
+     * 一条 {@link DBLog.Kind#COMPACT} 日志承载。新 COMMIT 的凭据走既有
+     * {@code shared → finally release} 路径，合并不新增释放点。
+     *
+     * <p>已是快进（{@code current ∈ ancestors(other)}）以
+     * {@link DBMergeFastForwardException} 拒绝——该走 D 段 pull 先拉后移；
+     * 前置不可判定（LCA 歧义、链不完整、折叠段内位置无法经 COMPACT 日志
+     * 旧→新映射解析、跨 CHECKPOINT）以 {@link DBMergeUnresolvableException}
+     * 拒绝。三者都走 {@code Result.failure} 带内交付。
+     */
+    Result<DBMergeResult> merge(Keyword dbid, DBSnapshotPointer other, DBLogMeta meta);
+
+    // ─────────────────── 协作段：两个新增原子原语 ───────────────────
+    //
+    // <p>四步设计定稿（工作流 → API → 原语 → 结构）落地：L1 原子动作
+    // 由 12 个扩到 14 个，只新增 absorb / land 两个；它们与九个压缩
+    // 形态、detachCheckpointOrigin、恢复三动作一样<b>不进 1..9 序号</b>，
+    // 也<b>不进 DBSession 必要方法面</b>——协作是装配 / 运维面，Session
+    // 运行时不承担。门面组合层（DBCollab）只用原子原语 ∪ DBPeer 三方法。
+
+    /**
+     * <b>图补全（信息到达的唯一新增原语）</b>：把 {@link DBBundle} 的缺失
+     * 节点并入同一张图。
+     *
+     * <p><b>写序</b>：quarantine 逐项 {@code verifyShaCrc}（prerequisites
+     * 必须本地已存在且 sha 可验证）→ <b>一次性并图</b> → 刷新声明视图；
+     * 半包失败则整包丢弃、Ref 与图都不动。遵循「entry + sha 先落、
+     * head 最后原子重写」——本方法<b>根本不写 head</b>。
+     *
+     * <p><b>所有权</b>：节点保留原 id / sha、parent 可能不在 HEAD 链上，
+     * 属历史搬运，<b>不 shared、不 release、不产凭据</b>；manager 侧
+     * 唯一释放点仍是 {@link #commit}。不动 HEAD、不 merge、不产新
+     * COMMIT、不进 1..9 序号。只交付 want 的祖先闭包、不拉旁支，是
+     * 「占用有界」的前提。
+     */
+    Result<DBAbsorbResult> absorb(Keyword dbid, DBBundle bundle);
+
+    /**
+     * <b>落地（唯一新增的写侧原语）</b>：在<b>指定 parent</b> 上写一次新
+     * 提交，并把当前身份 Ref 指向它。
+     *
+     * <p>统一三处看似不同的动作：C 段 {@link #merge} 是
+     * {@code land(当前 HEAD, 另一支净变换)} 的实例；协作 rebase 落地是
+     * {@code land(远程位置, 本地净变换)}；决议落地是
+     * {@code land(远程位置, diffState(远程状态, 决议状态))}。单 parent，
+     * 不引入双 parent / branch 抽象 / per-branch HEAD。
+     *
+     * <p><b>与 commit 的根本差异</b>：{@code commit} 要求
+     * {@code parent == HEAD}、走 {@code shared → finally release}、产生新
+     * id；本方法 parent 可不在 HEAD 链上，ops 属历史搬运 / 决议差，
+     * <b>不 shared、不 release</b>。ops 仍以 {@link DatabaseDiff} 表达，
+     * 与 commit 同口径——不收裸 {@code List<Oplog>}。
+     *
+     * <p><b>写序</b>：落点可验证 → 写 entry + sha（新 id）→ head 最后
+     * 原子重写 → 一条 {@link DBLog.Kind#COMPACT} 日志接续。旧→新位置
+     * 映射由 {@link DBLandResult#getOldToNew()} 承载，<b>不进日志</b>：
+     * 日志只审计、不参与定序（A 段核查结论不回潮）。失败走
+     * {@code Result.failure} 带内交付，不留半成品权威态。
+     */
+    Result<DBLandResult> land(Keyword dbid, DBSnapshotPointer parent,
+                              DatabaseDiff diff, DBLogMeta meta);
 
     /**
      * <b>一键清理（创建后运维的底层能力）</b>：带默认实现，故不属于
