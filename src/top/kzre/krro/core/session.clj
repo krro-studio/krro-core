@@ -6,49 +6,41 @@
    ResourceProxy 是显式 deftype 容器，用 instance? 判断，不用 keyword 标记。
    ResourceEntry 是 defrecord 显式声明。
 
-   资源四类（按 encode-fn / dispose-fn 有无）：
-     物化+持有句柄     (无 encode-fn, 有 dispose-fn) → 不包装，登记 resources
-     虚拟化+持有句柄   (有 encode-fn, 有 dispose-fn) → 包装 proxy；句柄生命周期
-                                                     由 encode-fn 释放、decode-fn 获取
-     物化+不持有句柄   (无 encode-fn, 无 dispose-fn) → 不包装，不登记
-     虚拟化+不持有句柄 (有 encode-fn, 无 dispose-fn) → 包装 proxy
+   两种数据进入形式：
+     热数据 — 物化对象 → commit 时包装 proxy（payload=nil），obj 进 obj-cache，
+             进入 warm 窗口；首次虚拟化时才调 encode-fn
+     冷数据 — ResourceProxy（含 payload）→ commit 时直接登记，
+             payload 进 payload-cache；不 decode，等 region 声明
 
-   物化对象按 identity 全局共享（obj-cache: identity → obj）：
-   Version.resources 只存虚拟形态元信息（identity → {:kw :proxy}），
-   创建后只读，不需要锁。同一 identity 跨 Version 只有一个物化对象。
+   物化对象和 payload 按 identity 全局共享：
+     obj-cache:     identity → obj       (物化态)
+     payload-cache: identity → payload   (虚拟态)
+   Version.resources 只存 identity → ResourceEntry（proxy 可含首次引入的 payload）。
 
-   句柄生命周期约定：
-     物化 → 虚拟化：encode-fn 负责释放/转移句柄，产出虚拟 payload
-     虚拟化 → 物化：decode-fn 负责从 payload 获取句柄，产出物化对象
-     Version 不可达：dispose-fn 负责释放，接收
-                     {:identity id :bean obj :virtual payload}
+   句柄生命周期：
+     物化 → 虚拟化：encode-fn 释放/转移句柄，产出 payload
+     虚拟化 → 物化：decode-fn 从 payload 获取句柄，产出对象
+     Version 不可达：dispose-fn 接收 {:identity id :bean obj :virtual payload}
 
-   pin! 是引用计数式保护：pin 期间（count > 0）资源不会被虚拟化。
-   唯一的公开物化入口——裸物化不提供。
-
-   防抖：
-     region 退出后资源不立即虚拟化，等 warm-ms 后再检查；窗口内若资源
-     被新的 region 声明，取消挂起的虚拟化。warm-ms=0 表示立即虚拟化。
+   pin! 是引用计数式保护。
+   commit 后自动调度 warm 虚拟化——热数据在窗口内保持物化，到期后无引用则虚拟化。
 
    公开 DSL：
-     (<>)                     打开会话，退出自动关闭；嵌套时复用外层会话
-     (lets [r path ...] ...)  声明一个或多个观察区域；绑定符号自动 deref，
-                              拿到的是物化视图（不需要 @r）。每个绑定对应一个 path。
-     (set-warm-ms! n)         配置防抖窗口毫秒数
-
-   会话是同步的：不要在 body 结束后持有 Session/Region 做异步访问——
-   拿新会话重新读取。"
+     (proxy kw id payload)    构造冷数据代理
+     (<> body...)             打开会话；嵌套复用外层
+     (lets [r path ...] ...)  声明观察区域；绑定符号自动 deref
+     (set-warm-ms! n)         防抖窗口毫秒数"
+  (:refer-clojure :exclude [proxy])
   (:require
     [clojure.walk :as walk])
   (:import
-    (top.kzre.krro.core Identity)
     (clojure.lang IDeref)
     (java.lang AutoCloseable)
     (java.util Collections IdentityHashMap Map$Entry Set)
-    (java.util.concurrent ConcurrentHashMap Executors ThreadFactory
-                          ScheduledExecutorService ScheduledFuture TimeUnit)
+    (java.util.concurrent ConcurrentHashMap Executors ScheduledExecutorService
+                          ScheduledFuture ThreadFactory TimeUnit)
     (java.util.concurrent.atomic AtomicLong)
-    (java.util.function Function)))
+    (top.kzre.krro.core Identity)))
 
 ;; ── ResourceProxy：显式容器 ──────────────────────────
 
@@ -59,6 +51,14 @@
 (defn- proxy-type [^ResourceProxy x] (.-resource-type x))
 (defn- proxy-identity [^ResourceProxy x] (.-identity x))
 (defn- proxy-payload [^ResourceProxy x] (.-payload x))
+
+(defn proxy
+  "构造一个虚拟态资源代理。payload 是 encode-fn 的输出（或等价物）。
+   用于以冷数据形式引入资源——commit 时不 decode，等 region 声明后物化。
+   id 应与 Identity 接口返回的值一致。"
+  [kw id payload]
+  {:pre [(keyword? kw)]}
+  (->ResourceProxy kw id payload))
 
 ;; ── 身份 ──────────────────────────────────────────────
 
@@ -77,7 +77,7 @@
 
 (defrecord Version
   [data
-   ^IdentityHashMap resources   ;; identity → ResourceEntry（只读）
+   ^IdentityHashMap resources   ;; identity → ResourceEntry
    ^:boolean snapshot?])
 
 (defrecord Resource
@@ -88,6 +88,9 @@
 (def ^:private resource-registry (atom {}))
 (def ^:private active-regions (atom {}))   ;; region-id → observed-ids (Set)
 (def ^:private pin-counts (atom {}))       ;; identity → refcount
+
+(def ^:private obj-cache (ConcurrentHashMap.))
+(def ^:private payload-cache (ConcurrentHashMap.))
 
 ;; ── 资源注册 ──────────────────────────────────────────
 
@@ -100,7 +103,7 @@
      :dispose-fn  (fn [{:keys [identity bean virtual]}] -> any)
                      Version 不可达时释放。
                      :bean    当前物化对象，虚拟态为 nil
-                     :virtual proxy 的 payload，无 encode-fn 时为 nil"
+                     :virtual payload，无 encode-fn 时为 nil"
   [kw opts]
   (swap! resource-registry assoc kw (map->Resource opts)))
 
@@ -117,18 +120,24 @@
 
 ;; ── 编解码原语 ────────────────────────────────────────
 
-(defn- decode-proxy [^ResourceProxy proxy]
-  (let [kw        (proxy-type proxy)
-        decode-fn (:decode-fn (get @resource-registry kw))]
-    (if decode-fn (decode-fn (proxy-payload proxy)) proxy)))
+(defn- decode-payload [kw payload]
+  (let [decode-fn (:decode-fn (get @resource-registry kw))]
+    (when decode-fn (decode-fn payload))))
+
+(defn- encode-obj [kw obj]
+  (let [encode-fn (:encode-fn (get @resource-registry kw))]
+    (when encode-fn (encode-fn obj))))
 
 ;; ── 剪枝式 walk ──────────────────────────────────────
 
 (defn- walk-resources
+  "遇到 ResourceProxy → 用 (handler (proxy-type x) x) 处理；
+   遇到物化资源 → 用 (handler (resource-type x) x) 处理并停止递归；
+   非资源容器递归。"
   [handler data]
   (cond
     (proxy? data)
-    data
+    (handler (proxy-type data) data)
 
     :else
     (if-let [kw (resource-type data)]
@@ -143,57 +152,73 @@
         :else          data))))
 
 ;; ── 版本构造 ──────────────────────────────────────────
+;;
+;; 物化对象 + encode-fn → 包装 proxy（payload=nil），obj 进 obj-cache（热数据）
+;; ResourceProxy（含 payload）→ 直接登记，payload 进 payload-cache（冷数据）
+;; 物化对象 + 无 encode-fn → 保留 obj，有 dispose-fn 则登记
 
 (defn- version [data snapshot?]
   (let [resources (IdentityHashMap.)]
     (let [transformed
           (walk-resources
             (fn [kw x]
-              (let [id        (obj-identity x)
-                    reg       (get @resource-registry kw)
-                    encode-fn (:encode-fn reg)
-                    dispose?  (some? (:dispose-fn reg))]
-                (if encode-fn
-                  (let [payload (encode-fn x)
-                        proxy   (->ResourceProxy kw id payload)]
-                    (.put resources id (->ResourceEntry kw proxy))
-                    proxy)
-                  (do
-                    (when dispose?
-                      (.put resources id (->ResourceEntry kw nil)))
-                    x))))
+              (if (proxy? x)
+                ;; 冷数据：已经 proxy，直接登记，不 decode
+                (let [id (proxy-identity x)]
+                  (when-not (.containsKey resources id)
+                    (.put resources id (->ResourceEntry kw x))
+                    (when-let [p (proxy-payload x)]
+                      (.put payload-cache id p)))
+                  x)
+                ;; 热数据或不可虚拟化对象
+                (let [id        (obj-identity x)
+                      reg       (get @resource-registry kw)
+                      encode-fn (:encode-fn reg)
+                      dispose?  (some? (:dispose-fn reg))]
+                  (if encode-fn
+                    ;; 热数据：proxy payload=nil（延迟 encode），obj 立即进 cache
+                    (let [proxy (->ResourceProxy kw id nil)]
+                      (.put resources id (->ResourceEntry kw proxy))
+                      (.put obj-cache id x)
+                      proxy)
+                    ;; 无 encode-fn → 不可虚拟化，保留 obj
+                    (do
+                      (when dispose?
+                        (.put resources id (->ResourceEntry kw nil)))
+                      x)))))
             data)]
       (->Version transformed resources snapshot?))))
 
-;; ── 物化缓存（按 identity 全局共享） ──────────────────
-;;
-;; 同一 identity 跨 Version 只有一个物化对象。
-;; ConcurrentHashMap 保证 computeIfAbsent 只 decode 一次。
-
-(def ^:private obj-cache (ConcurrentHashMap.))
-
-(defn- compute-if-absent [^ConcurrentHashMap m k f]
-  (.computeIfAbsent m k
-                    (reify Function
-                      (apply [_ _] (f)))))
+;; ── 物化/虚拟化原语 ───────────────────────────────────
 
 (defn- materialize-resource!
-  "确保 id 物化，返回 obj。version 不含该 id 时返回 nil。"
+  "确保 id 物化，返回 obj。version 不含该 id 时返回 nil。
+   查找顺序：obj-cache → payload-cache → proxy.payload（冷数据首次引入）"
   [version id]
-  (when-let [entry (some-> ^IdentityHashMap (.-resources ^Version version) (.get id))]
+  (when-let [^ResourceEntry entry (some-> ^IdentityHashMap (.-resources ^Version version) (.get id))]
     (or (.get obj-cache id)
-        (when-let [proxy (:proxy entry)]
-          (compute-if-absent obj-cache id #(decode-proxy proxy))))))
+        (let [payload (or (.get payload-cache id)
+                          (some-> ^ResourceProxy (:proxy entry) proxy-payload))]
+          (when payload
+            (let [obj (decode-payload (:kw entry) payload)]
+              (when obj
+                (.put obj-cache id obj)
+                (when-not (.containsKey payload-cache id)
+                  (.put payload-cache id payload))
+                obj)))))))
 
-(defn- try-virtualize!
-  "尝试虚拟化。可虚拟化（有 proxy）且当前物化的资源都可虚拟化。
-   虚拟化从全局 obj-cache 移除——同一 identity 跨 version 共享。"
-  [version id]
-  (when-let [entry (some-> ^IdentityHashMap (.-resources ^Version version) (.get id))]
-    (when (:proxy entry)
-      (let [obj (.get obj-cache id)]
-        (when (and obj (.remove obj-cache id obj))
-          true)))))
+(defn- try-virtualize! [version id]
+  (when-let [^ResourceEntry entry (some-> ^IdentityHashMap (.-resources ^Version version) (.get id))]
+    (when-let [proxy (:proxy entry)]
+      (when-let [obj (.get obj-cache id)]
+        (let [encode-fn (:encode-fn (get @resource-registry (:kw entry)))]
+          (if encode-fn
+            (let [payload (encode-fn obj)]
+              (.put payload-cache id payload)
+              (.remove obj-cache id obj)
+              true)
+            false))))))
+
 
 ;; ── 历史 ──────────────────────────────────────────────
 
@@ -223,8 +248,9 @@
 (def ^:private warm-ms* (atom 5000))
 
 (defn set-warm-ms!
-  "设置虚拟化防抖窗口（毫秒）。region 退出后，资源在窗口期内不被虚拟化；
-   窗口内若被新 region 声明则取消挂起的虚拟化。0 表示立即虚拟化。"
+  "设置虚拟化防抖窗口（毫秒）。region 退出或 commit 后，资源在窗口期内
+   不被虚拟化；窗口内若被新 region 声明则取消挂起的虚拟化。
+   0 表示立即虚拟化。"
   [n]
   {:pre [(integer? n) (>= n 0)]}
   (reset! warm-ms* n))
@@ -247,6 +273,65 @@
   (or (contains? @pin-counts id)
       (some (fn [[_ ^Set ids]] (.contains ids id)) @active-regions)))
 
+;; ── 手动虚拟化 ────────────────────────────────────────
+;; 放在 pin! / unpin! 之后
+
+;; ── 手动虚拟化 ────────────────────────────────────────
+
+(defn virtualize!
+  "手动虚拟化指定 id 的资源。绕过 warm-ms 防抖窗口立即执行。
+   遵守 pin / active-region 保护——如果资源当前被观察到
+   （pin 或 active region 声明），则跳过（不报错）。
+
+   返回 true 表示成功执行了虚拟化；false 表示跳过
+   （被保护、已虚拟、无 encode-fn 不可虚拟化、或 id 不存在）。
+
+   根本动机：下沉已存在的热数据。
+     proxy 入口只能「从外部引入新冷数据」——要求用户已有 payload
+     并走一次 commit。但用户在 session 下产生的数据通常是物化的
+     （正在编辑、刚构建、刚从网络拉取），提交后就是热数据。
+     如果它们是冷的（如写盘后、从服务器拉到的快照、外部导入的
+     数据集），用户不该被迫伪造 proxy 重新进入。
+
+     virtualize! 让用户在当前状态里直接把某个 id 下沉：
+       - 不产生新版本（不污染历史）
+       - 不需要用户构造 payload（encode-fn 内部处理）
+       - 不要求 id 在某个特定 version（遍历 history 找 kw）
+
+   单向 API：没有对称的物化 API。物化只有一个规则——被观察到
+   就物化（region 声明或 pin! 保护）。虚拟化是主动判断（冷数据），
+   物化是被动响应（声明观察）。
+
+   典型用法：写盘后释放。
+     (let [doc (edit r)]
+       (write-to-disk! doc)
+       (sess/commit {:doc doc})
+       (sess/virtualize! (:id doc)))
+     encode-fn 可以复用已写盘的状态——比如检测到文件已存在就跳过
+     重复写盘，只释放句柄。这要求 encode-fn 幂等（可重复调用）。
+
+   注意：region 内调用会跳过（资源仍被观察）。
+     如需在 region 内下沉，先关闭 region 或调 unpin! 解除保护。"
+  [id]
+  (cond
+    (id-still-referenced? id)
+    false
+
+    :else
+    (if-let [obj (.get ^ConcurrentHashMap obj-cache id)]
+      (let [kw (or (some (fn [v]
+                           (when-let [e (.get ^IdentityHashMap (.-resources ^Version v) id)]
+                             (:kw e)))
+                         (:versions @history*))
+                   (resource-type obj))]
+        (if-let [encode-fn (when kw (:encode-fn (get @resource-registry kw)))]
+          (let [payload (encode-fn obj)]
+            (.put ^ConcurrentHashMap payload-cache id payload)
+            (.remove ^ConcurrentHashMap obj-cache id obj)
+            true)
+          false))
+      false)))
+
 (defn- cancel-pending-virtualize! [id]
   (when-let [^ScheduledFuture f (get @pending-virtualize id)]
     (.cancel f false)
@@ -263,6 +348,22 @@
             (long delay-ms)
             TimeUnit/MILLISECONDS)]
     (swap! pending-virtualize assoc id f)))
+
+(defn- schedule-initial-warm!
+  "commit 后对已物化的资源调度 initial warm 虚拟化。
+   已被 region 引用或已 pin 的跳过（schedule-virtualize! 的检查会兜底）。"
+  [version]
+  (let [delay-ms (warm-ms)
+        ids      (let [s (Collections/newSetFromMap (IdentityHashMap.))]
+                   (doseq [^Map$Entry e (.entrySet ^IdentityHashMap (.-resources version))]
+                     (.add s (.getKey e)))
+                   s)]
+    (doseq [id ids]
+      (when (.get obj-cache id)         ;; 只调度已物化的
+        (if (pos? delay-ms)
+          (schedule-virtualize! version id delay-ms)
+          (when-not (id-still-referenced? id)
+            (try-virtualize! version id)))))))
 
 ;; ── 会话 ──────────────────────────────────────────────
 
@@ -296,8 +397,10 @@
             proxy (:proxy entry)]
         (when-not (.contains other-ids id)
           (let [obj     (.get obj-cache id)
-                payload (when proxy (proxy-payload proxy))]
+                payload (or (.get payload-cache id)
+                            (some-> ^ResourceProxy proxy proxy-payload))]
             (.remove obj-cache id)
+            (.remove payload-cache id)
             (when-let [f (:dispose-fn (get registry kw))]
               (try
                 (f {:identity id
@@ -382,10 +485,8 @@
           (if (proxy? x)
             (let [id (proxy-identity x)]
               (if (contains? observed-ids id)
-                ;; 本 region 声明：物化（cache-first，miss 则 decode）
                 (or (materialize-resource! version id) x)
-                ;; 未声明：只查 cache，命中返回 obj，miss 保持 proxy
-                (or (.get ^ConcurrentHashMap obj-cache id) x)))
+                (or (.get obj-cache id) x)))
             x))
         data)))
   AutoCloseable
@@ -403,7 +504,7 @@
                 (schedule-virtualize! version id delay-ms)
                 (try-virtualize! version id)))))))))
 
-(defn region*
+(defn region
   "内部函数，供 lets 宏使用。paths 是路径列表（每个路径是一个 vector）。"
   [session paths]
   (let [version (:version session)
@@ -427,14 +528,27 @@
   (materialize-resource! (:version session) id)
   id)
 
-(defn unpin!
-  "减少 pin 计数。归零后解除保护。"
-  [id]
+(defn- find-version-for-id [id]
+  (some (fn [v]
+          (when (.containsKey ^IdentityHashMap (.-resources ^Version v) id)
+            v))
+        (:versions @history*)))
+
+(defn unpin! [id]
   (swap! pin-counts
          (fn [m]
            (if-let [c (get m id)]
              (if (> c 1) (assoc m id (dec c)) (dissoc m id))
              m)))
+  ;; 归零后：若仍物化、无 region 引用，重新调度 warm 虚拟化
+  (when (and (not (contains? @pin-counts id))
+             (not (some (fn [[_ ^Set ids]] (.contains ids id)) @active-regions))
+             (.get obj-cache id))
+    (when-let [v (find-version-for-id id)]
+      (let [delay-ms (warm-ms)]
+        (if (pos? delay-ms)
+          (schedule-virtualize! v id delay-ms)
+          (try-virtualize! v id)))))
   nil)
 
 ;; ── 动态变量 + 宏 API ─────────────────────────────────
@@ -466,7 +580,7 @@
           form  (reduce
                   (fn [inner [sym path]]
                     (let [reg-sym (gensym "region__")]
-                      `(let [~reg-sym (region* *session* [~path])]
+                      `(let [~reg-sym (region *session* [~path])]
                          (try
                            (let [~sym @~reg-sym]
                              ~inner)
@@ -483,7 +597,8 @@
    - snapshot? true 表示临时快照，下次提交时丢弃并释放
    - 截断 redo 分支；当前是 snapshot 则先丢弃
    - 超出 max-history-count 从最旧裁剪
-   - 被丢弃版本锁外 dispose"
+   - 被丢弃版本锁外 dispose
+   - 提交后对物化资源调度 initial warm 虚拟化"
   ([data] (commit data {}))
   ([data {:keys [snapshot?] :or {snapshot? false}}]
    (let [new-version (version data snapshot?)
@@ -504,4 +619,5 @@
                      (vec dropped)))]
      (doseq [v dropped]
        (dispose-version v))
+     (schedule-initial-warm! new-version)
      new-version)))
