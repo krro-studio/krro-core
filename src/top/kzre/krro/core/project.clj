@@ -1,10 +1,4 @@
-(ns ^:deprecated top.kzre.krro.core.project
-  "全局项目数据管理。运行时项目数据是普通的不可变 EDN map，存储在 atom 中。
-
-  放弃可持久化的项目原子，接受运行时和写入磁盘时候结构不一致。
-  持久化项目数据是两部分。
-  edn 头部，和字节尾部。
-  加载项目时候字节尾部会读取为响应式刷新的懒资源代理。"
+(ns top.kzre.krro.core.project
   (:require
     [top.kzre.krro.core.resource :as res]))
 
