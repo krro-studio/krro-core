@@ -1,4 +1,4 @@
-(ns top.kzre.krro.core.project
+(ns ^:deprecated top.kzre.krro.core.project
   (:require
     [top.kzre.krro.core.resource :as res]))
 
