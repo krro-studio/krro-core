@@ -1,4 +1,28 @@
-(ns top.kzre.krro.core.util)
+(ns top.kzre.krro.core.util
+  (:import
+   [clojure.lang IPersistentMap IRecord]
+   (java.net URI)
+   (java.sql Date)
+   (java.util UUID)))
+
+(defn edn-scalar? [data]
+  (or (nil? data)
+      (boolean? data)
+      (number? data)
+      (string? data)
+      (keyword? data)
+      (symbol? data)
+      (char? data)
+      (instance? Date data)
+      (instance? UUID data)
+      (instance? URI data)))
+
+(defn primitive-map?
+  "判断是否为普通不可变 map（非 defrecord）。"
+  [x]
+  (and (map? x)
+       (not (instance? IRecord x))
+       (instance? IPersistentMap x)))
 
 (defn take-padded
   "从 coll 中取前 n 个元素，不足部分用 default-value（默认 nil）补齐。

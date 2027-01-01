@@ -2,7 +2,7 @@
   (:require
     [top.kzre.krro.core.resource :as res]))
 
-(defonce project (atom {}))
+(defonce ^:deprecated project (atom {}))
 
 
 ;; ── 资源便捷操作 ──────────────────────────────────

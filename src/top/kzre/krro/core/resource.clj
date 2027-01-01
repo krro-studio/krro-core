@@ -1,26 +1,17 @@
-(ns top.kzre.krro.core.resource
-  "统一的编解码系统，上下文驱动的编码，纯数据驱动的解码。
-   编码器根据 ctx (keyword) 决定序列化策略（如 :memory/:project-save/:vcs）。
-   解码器无需上下文，代理 map 自带足够的类型和数据信息。
-   注册的编解码器签名为：
-     encoder: (fn [obj ctx] -> proxy-map)
-     decoder: (fn [proxy-map] -> obj)
-   pred 可以是函数或 Class，若为 Class 则自动优化为 instance? 检查并建立快速索引。
-   "
-  (:import (clojure.lang IDeref IPersistentMap IRecord)
-           (java.net URI)
-           (java.util Date UUID)
-           (top.kzre.krro.core ResourceDelay)))
+(ns ^:deprecated top.kzre.krro.core.resource
+  (:require
+    [top.kzre.krro.core.util :as util]))
 
-;; ── 工具：区分普通 Map 和 DefRecord ────────────────
-(defn primitive-map?
-  "判断是否为普通不可变 map（非 defrecord）。"
-  [x]
-  (and (map? x)
-       (not (instance? IRecord x))
-       (instance? IPersistentMap x)))
+(deftype ^:private VirtualProxy [fn])
 
-;; ── 编解码注册表 ──────────────────────────────────
+(defn ^:private materialize [^VirtualProxy p]
+  ((.-fn p)))
+
+(defmacro ^:private virtual-proxy
+  [& body]
+  (list 'new 'Proxy (list* `^{:once true} fn* [] body)))
+
+
 (defonce ^:private codec-registry (atom {}))
 (defonce ^:private class->type-atom (atom {}))   ;; Class → type-kw 快速索引
 
@@ -59,7 +50,7 @@
   (= (::resource-type encoded) resource-type))
 
 (defn encoded? [m]
-  (and (primitive-map? m)
+  (and (util/primitive-map? m)
        (get-resource-type m)))
 
 ;; ── 内部查找编码器（利用 Class 快速索引） ────────────────────────────────
@@ -72,14 +63,14 @@
       (when-let [resource-type (get class-type-kw (class obj))]
         (when-let [{:keys [encoder]} (get @codec-registry resource-type)]
           (let [encoded (encoder obj ctx)]
-            (if (primitive-map? encoded)
+            (if (util/primitive-map? encoded)
               (assoc encoded ::resource-type resource-type)
               (throw (ex-info "encoded resource must be a primitive map!" {:resource-type  resource-type})))))))
     (let [entries @codec-registry]
       (some (fn [[type-kw {:keys [pred encoder]}]]
               (when (pred obj)
                 (let [encoded (encoder obj ctx)]
-                  (when (and (primitive-map? encoded) (resource-type? encoded type-kw))
+                  (when (and (util/primitive-map? encoded) (resource-type? encoded type-kw))
                     encoded))))
             entries))))
 
@@ -90,23 +81,13 @@
   ([data] (encode data :memory))
   ([data ctx]
    (cond
-     (primitive-map? data) (into {} (map (fn [[k v]] [k (encode v ctx)]) data))
+     (util/primitive-map? data) (into {} (map (fn [[k v]] [k (encode v ctx)]) data))
      (vector? data) (mapv #(encode % ctx) data)
      (seq? data)    (map #(encode % ctx) data)
      (set? data)    (into #{} (map #(encode % ctx) data))
 
      ;; EDN 原生标量：直接通过
-     (or (nil? data)
-         (boolean? data)
-         (number? data)
-         (string? data)
-         (keyword? data)
-         (symbol? data)
-         (char? data)
-         (instance? Date data)
-         (instance? UUID data)
-         (instance? URI data))
-     data
+     (util/edn-scalar? data) data
 
      ;; 其他 Java 对象：尝试编码
      :else
@@ -133,35 +114,27 @@
        encoded)
      encoded)))
 
-(defn- shallow-realize
-  "递归强制所有嵌套集合中的 delay，返回完全具体化的版本。"
+(defn- realize
+  "递归强制所有 delay，返回完全具体化的数据。"
   [x]
   (cond
-    (instance? IDeref x) (shallow-realize @x)
-    (map? x) (into {} (map (fn [[k v]] [k (shallow-realize v)]) x))
-    (vector? x) (mapv shallow-realize x)
-    (seq? x) (doall (map shallow-realize x))
-    (set? x) (into #{} (map shallow-realize x))
+    (instance? VirtualProxy x) (realize (materialize x))
+    (util/primitive-map? x) (into {} (map (fn [[k v]] [k (realize v)]) x))
+    (vector? x) (mapv realize x)
+    (seq? x) (map realize x)
+    (set? x) (into #{} (map realize x))
     :else x))
 
-
-(defmacro ^:private decode-delay
-  [& body]
-  (list 'new 'top.kzre.krro.core.ResourceDelay (list* `^{:once true} fn* [] body)))
-
-(defn- resource-delay? [m]
-  (instance? ResourceDelay m))
 
 (defn- lazy-decode
   "自底向上惰性解码，返回的结构中代理 map 被 delay 替换。无需上下文。"
   [m]
   (cond
-    (primitive-map? m)
+    (util/primitive-map? m)
     (let [processed (into {} (map (fn [[k v]] [k (lazy-decode v)]) m))]
       (if (encoded? m)
-        (decode-delay (decode* (shallow-realize processed)))
+        (virtual-proxy (decode* (realize processed)))
         processed))
-
     (vector? m) (mapv lazy-decode m)
     (seq? m)    (map lazy-decode m)
     (set? m)    (into #{} (map lazy-decode m))
@@ -172,17 +145,6 @@
   [data]
   (lazy-decode data))
 
-;; ── 强制求值, ──────────────────────────────────────
-(defn- realize
-  "递归强制所有 delay，返回完全具体化的数据。"
-  [x]
-  (cond
-    (resource-delay? x) (realize @x)
-    (primitive-map? x) (into {} (map (fn [[k v]] [k (realize v)]) x))
-    (vector? x) (mapv realize x)
-    (seq? x) (map realize x)
-    (set? x) (into #{} (map realize x))
-    :else x))
 
 
 (defn activate-resource!
@@ -216,4 +178,3 @@
        (let [encoded (encode val ctx)]
          (swap! project-atom assoc-in path encoded)
          encoded)))))
-
